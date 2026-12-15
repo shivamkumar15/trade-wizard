@@ -1,0 +1,7 @@
+symbol,is_fno_eligible,in_fno_ban,surveillance_flag,price_band_pct,next_earnings_date,ex_corp_action_date,corp_action_note
+# Optional India-specific exchange override table.
+# Populate from official NSE circulars / MWPL ban / ASM-GSM / corporate-action CSVs,
+# or pass a custom file via `--flags-csv path/to/flags.csv`.
+# Allowed surveillance_flag values: NONE, ASM_1, ASM_2, GSM, T2T
+# Example:
+# SAMPLE_ASM,0,0,ASM_2,5,,,

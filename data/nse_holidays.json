@@ -1,0 +1,45 @@
+{
+  "metadata": {
+    "exchange": "NSE India (Capital Market / Equity Segment)",
+    "sources": [
+      "2026: Official NSE Circular NSE/CMTR/71775 & NIFTY Indices Holiday Calendar (confirmed)",
+      "2027: Tentative reference list pending official NSE circular (expected mid-Dec 2026)"
+    ],
+    "last_reviewed": "2026-12-07"
+  },
+  "year_status": {
+    "2026": "confirmed",
+    "2027": "tentative"
+  },
+  "holidays": {
+    "2026-01-15": "Municipal Corporation Election - Maharashtra",
+    "2026-01-26": "Republic Day",
+    "2026-03-03": "Holi",
+    "2026-03-26": "Shri Ram Navami",
+    "2026-03-31": "Shri Mahavir Jayanti",
+    "2026-04-03": "Good Friday",
+    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2026-05-01": "Maharashtra Day",
+    "2026-05-28": "Bakri Id",
+    "2026-06-26": "Muharram",
+    "2026-09-14": "Ganesh Chaturthi",
+    "2026-10-02": "Mahatma Gandhi Jayanti",
+    "2026-10-20": "Dussehra",
+    "2026-11-10": "Diwali-Balipratipada",
+    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2026-12-25": "Christmas",
+    "2027-01-26": "Republic Day (Tentative)",
+    "2027-03-10": "Id-Ul-Fitr / Ramadan Eid (Tentative)",
+    "2027-03-22": "Holi (Tentative)",
+    "2027-03-26": "Good Friday (Tentative)",
+    "2027-04-14": "Dr. Baba Saheb Ambedkar Jayanti (Tentative)",
+    "2027-04-15": "Shri Ram Navami (Tentative)",
+    "2027-04-19": "Shri Mahavir Jayanti (Tentative)",
+    "2027-05-17": "Bakri Id (Tentative)",
+    "2027-06-16": "Muharram (Tentative)",
+    "2027-10-29": "Diwali Laxmi Pujan (Tentative)"
+  },
+  "special_sessions": {
+    "2026-11-08": "Diwali Laxmi Pujan (Muhurat Trading Session)"
+  }
+}

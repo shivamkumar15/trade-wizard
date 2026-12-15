@@ -1,0 +1,51 @@
+symbol,company_name,sector,bse_code,amfi_rank,is_fno_eligible
+RELIANCE,Reliance Industries Ltd.,Energy,500325,1,1
+TCS,Tata Consultancy Services Ltd.,IT,532540,2,1
+HDFCBANK,HDFC Bank Ltd.,Financial Services,500180,3,1
+BHARTIARTL,Bharti Airtel Ltd.,Telecom,532454,4,1
+ICICIBANK,ICICI Bank Ltd.,Financial Services,532174,5,1
+INFY,Infosys Ltd.,IT,500209,6,1
+SBIN,State Bank of India,Financial Services,500112,7,1
+HINDUNILVR,Hindustan Unilever Ltd.,FMCG,500696,8,1
+ITC,ITC Ltd.,FMCG,500875,9,1
+LT,Larsen & Toubro Ltd.,Infrastructure,500510,10,1
+BAJFINANCE,Bajaj Finance Ltd.,Financial Services,500034,11,1
+HCLTECH,HCL Technologies Ltd.,IT,532281,12,1
+MARUTI,Maruti Suzuki India Ltd.,Automobile,532500,13,1
+SUNPHARMA,Sun Pharmaceutical Industries Ltd.,Pharma,524715,14,1
+KOTAKBANK,Kotak Mahindra Bank Ltd.,Financial Services,500247,15,1
+M&M,Mahindra & Mahindra Ltd.,Automobile,500520,16,1
+ULTRACEMCO,UltraTech Cement Ltd.,Cement,532538,17,1
+AXISBANK,Axis Bank Ltd.,Financial Services,532215,18,1
+NTPC,NTPC Ltd.,Power,532555,19,1
+ONGC,Oil & Natural Gas Corporation Ltd.,Energy,500312,20,1
+TITAN,Titan Company Ltd.,Consumer Durables,500114,21,1
+ADANIPORTS,Adani Ports & SEZ Ltd.,Infrastructure,532921,22,1
+ADANIENT,Adani Enterprises Ltd.,Metals & Mining,512599,23,1
+POWERGRID,Power Grid Corporation of India Ltd.,Power,532898,24,1
+WIPRO,Wipro Ltd.,IT,507685,25,1
+TMPV,Tata Motors Passenger Vehicles Ltd.,Automobile,500570,26,1
+BAJAJFINSV,Bajaj Finserv Ltd.,Financial Services,532978,27,1
+COALINDIA,Coal India Ltd.,Energy,533278,28,1
+ASIANPAINT,Asian Paints Ltd.,Consumer Durables,500820,29,1
+BAJAJ-AUTO,Bajaj Auto Ltd.,Automobile,532977,30,1
+JSWSTEEL,JSW Steel Ltd.,Metals & Mining,500228,31,1
+TRENT,Trent Ltd.,Retail,500251,32,1
+BEL,Bharat Electronics Ltd.,Defence,500049,33,1
+NESTLEIND,Nestle India Ltd.,FMCG,500790,34,1
+TATASTEEL,Tata Steel Ltd.,Metals & Mining,500470,35,1
+GRASIM,Grasim Industries Ltd.,Cement,500300,36,1
+SBILIFE,SBI Life Insurance Company Ltd.,Financial Services,540719,37,1
+TECHM,Tech Mahindra Ltd.,IT,532755,38,1
+HINDALCO,Hindalco Industries Ltd.,Metals & Mining,500440,39,1
+EICHERMOT,Eicher Motors Ltd.,Automobile,505200,40,1
+HDFCLIFE,HDFC Life Insurance Company Ltd.,Financial Services,540777,41,1
+CIPLA,Cipla Ltd.,Pharma,500087,42,1
+SHRIRAMFIN,Shriram Finance Ltd.,Financial Services,511218,43,1
+DRREDDY,Dr. Reddy's Laboratories Ltd.,Pharma,500124,44,1
+APOLLOHOSP,Apollo Hospitals Enterprise Ltd.,Healthcare,508869,45,1
+TATACONSUM,Tata Consumer Products Ltd.,FMCG,500800,46,1
+HEROMOTOCO,Hero MotoCorp Ltd.,Automobile,500182,47,1
+INDUSINDBK,IndusInd Bank Ltd.,Financial Services,532187,48,1
+BPCL,Bharat Petroleum Corporation Ltd.,Energy,500547,49,1
+JIOFIN,Jio Financial Services Ltd.,Financial Services,543940,50,1
