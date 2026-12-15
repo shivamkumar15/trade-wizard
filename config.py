@@ -1,4 +1,4 @@
-"""Central configuration for the Indian Equity Quantitative Research Pipeline (v2.0).
+﻿"""Central configuration for the Indian Equity Quantitative Research Pipeline (v2.0).
 
 Single source of truth for scoring weights, valuation cutoffs, trading-cost assumptions,
 sector classifications (Lender BFSI vs. Fee-Based Financials vs. Capital-Intensive),
@@ -155,9 +155,7 @@ class DatabaseConfig:
     """Database connection settings. Switch to PostgreSQL via DATABASE_URL env var."""
 
     url: str = field(
-        default_factory=lambda: os.getenv(
-            "DATABASE_URL", f"sqlite:///{(DATA_DIR / 'equity_research.db').as_posix()}"
-        )
+        default_factory=lambda: (os.getenv("DATABASE_URL") or "").strip() or f"sqlite:///{(DATA_DIR / 'equity_research.db').as_posix()}"
     )
     echo: bool = False
     bulk_chunk_size: int = 500
@@ -284,7 +282,7 @@ class ScoringConfig:
     # Portfolio diversification cap for Master Top N
     max_per_sector_top_n: int = 3
 
-    # Position sizing display (illustrative ₹1,00,000 equity capital, 1% risk per trade)
+    # Position sizing display (illustrative â‚¹1,00,000 equity capital, 1% risk per trade)
     ref_capital_inr: float = 100_000.0
     risk_per_trade_pct: float = 1.0
 
@@ -356,3 +354,4 @@ class PipelineConfig:
         self.scoring.intraday.validate()
         self.scoring.swing.validate()
         self.scoring.long_term.validate()
+
