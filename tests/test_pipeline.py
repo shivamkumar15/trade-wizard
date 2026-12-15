@@ -1325,5 +1325,29 @@ class TestInstitutionalQuantV3(unittest.TestCase):
         self.assertGreater(illiquid.impact_component_pct, liquid.impact_component_pct)
 
 
+
+    def test_http_client_per_host_403_circuit_breaker(self) -> None:
+        from unittest.mock import MagicMock
+        from config import ScrapingConfig
+        from scrapers.http_client import PoliteHttpClient
+
+        with tempfile.TemporaryDirectory() as td:
+            client = PoliteHttpClient(
+                ScrapingConfig(enable_disk_cache=False, respect_robots_txt=False),
+                Path(td),
+                host_403_circuit_threshold=2,
+            )
+            mock_resp = MagicMock()
+            mock_resp.status_code = 403
+            client.session.get = MagicMock(return_value=mock_resp)
+
+            self.assertIsNone(client.get_bytes("https://api.example.test/a", delay_range=(0.0, 0.0), check_robots=False))
+            self.assertIsNone(client.get_bytes("https://api.example.test/b", delay_range=(0.0, 0.0), check_robots=False))
+            self.assertTrue(client.is_host_blocked("https://api.example.test/c"))
+            # Third call must short-circuit with ZERO network call!
+            self.assertIsNone(client.get_bytes("https://api.example.test/c", delay_range=(0.0, 0.0), check_robots=False))
+            self.assertEqual(client.session.get.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

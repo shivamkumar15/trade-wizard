@@ -1,4 +1,4 @@
-"""Polite HTTP client with User-Agent rotation, jitter, backoff, caching, and robots.txt guard."""
+"""Polite HTTP client with curl_cffi TLS impersonation, per-host 403 circuit breaker, caching & robots.txt guard."""
 
 from __future__ import annotations
 
@@ -16,6 +16,14 @@ import requests
 from config import ScrapingConfig, USER_AGENTS
 
 logger = logging.getLogger(__name__)
+
+try:
+    from curl_cffi import requests as curl_requests  # type: ignore
+
+    HAS_CURL_CFFI = True
+except ImportError:
+    curl_requests = None
+    HAS_CURL_CFFI = False
 
 
 class RobotsGuard:
@@ -58,13 +66,32 @@ class RobotsGuard:
 
 
 class PoliteHttpClient:
-    """Rate-limited, retrying, disk-cached HTTP wrapper built on requests.Session."""
+    """Rate-limited, retrying, disk-cached HTTP wrapper with per-host 403 circuit breaker.
 
-    def __init__(self, cfg: ScrapingConfig, cache_dir: Path) -> None:
+    Automatically uses `curl_cffi.requests.Session(impersonate="chrome")` when installed
+    to avoid TLS-fingerprint 403 blocks on NSE/BSE Akamai WAFs, falling back seamlessly
+    to standard `requests.Session()`.
+    """
+
+    def __init__(
+        self,
+        cfg: ScrapingConfig,
+        cache_dir: Path,
+        *,
+        host_403_circuit_threshold: int = 2,
+    ) -> None:
         self.cfg = cfg
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.session = requests.Session()
+        self.host_403_circuit_threshold = max(1, host_403_circuit_threshold)
+
+        if HAS_CURL_CFFI:
+            self.session: Any = curl_requests.Session(impersonate="chrome")
+            self.transport = "curl_cffi_chrome"
+        else:
+            self.session = requests.Session()
+            self.transport = "requests"
+
         self.user_agent = random.choice(USER_AGENTS)
         self.session.headers.update(
             {
@@ -78,7 +105,12 @@ class PoliteHttpClient:
             }
         )
         self._last_request_by_host: dict[str, float] = {}
+        self._host_403_streak: dict[str, int] = {}
+        self._blocked_hosts: set[str] = set()
         self._robots = RobotsGuard(timeout_seconds=8)
+
+    def is_host_blocked(self, url: str) -> bool:
+        return urlparse(url).netloc in self._blocked_hosts
 
     def _cache_path(self, url: str, params: dict[str, Any] | None = None) -> Path:
         key = url if not params else f"{url}?{sorted(params.items())}"
@@ -124,13 +156,18 @@ class PoliteHttpClient:
         check_robots: bool = True,
         allow_404: bool = False,
     ) -> bytes | None:
-        """Perform a polite HTTP GET with optional cache, robots check, and exponential backoff."""
+        """Perform a polite HTTP GET with cache, robots check, fast-fail 403 circuit breaker, and backoff."""
         cache_file = self._cache_path(url, params)
         if use_cache:
             cached = self._read_cache(cache_file, ttl_hours=ttl_hours)
             if cached is not None:
                 logger.debug("Cache hit: %s", url)
                 return cached
+
+        host = urlparse(url).netloc
+        if host in self._blocked_hosts:
+            logger.debug("Circuit open for blocked host %s — skipping %s", host, url)
+            return None
 
         if check_robots and self.cfg.respect_robots_txt:
             if not self._robots.is_allowed(url, "*"):
@@ -151,12 +188,29 @@ class PoliteHttpClient:
                     timeout=self.cfg.timeout_seconds,
                 )
                 if resp.status_code == 200:
+                    self._host_403_streak[host] = 0
                     if use_cache:
                         self._write_cache(cache_file, resp.content)
                     return resp.content
                 if resp.status_code == 404 and allow_404:
+                    self._host_403_streak[host] = 0
                     return None
-                if resp.status_code in (403, 429, 500, 502, 503, 504):
+                if resp.status_code == 403:
+                    # Fast-fail on 403 (IP/WAF block) instead of burning 3x exponential backoff!
+                    streak = self._host_403_streak.get(host, 0) + 1
+                    self._host_403_streak[host] = streak
+                    if streak >= self.host_403_circuit_threshold:
+                        self._blocked_hosts.add(host)
+                        logger.warning(
+                            "HTTP 403 from %s (%d consecutive blocks) — opening circuit breaker for host '%s' for this run.",
+                            url,
+                            streak,
+                            host,
+                        )
+                    else:
+                        logger.warning("HTTP 403 from %s — fast-failing (streak %d/%d).", url, streak, self.host_403_circuit_threshold)
+                    return None
+                if resp.status_code in (429, 500, 502, 503, 504):
                     sleep_s = (self.cfg.backoff_base_seconds ** attempt) + random.uniform(0.5, 1.5)
                     logger.warning(
                         "HTTP %s from %s (attempt %d/%d) — retrying in %.1fs",
@@ -170,7 +224,7 @@ class PoliteHttpClient:
                     continue
                 logger.warning("HTTP %s from %s — not retrying", resp.status_code, url)
                 return None
-            except requests.RequestException as exc:
+            except Exception as exc:
                 sleep_s = (self.cfg.backoff_base_seconds ** attempt) + random.uniform(0.3, 1.2)
                 logger.warning(
                     "Request error on %s (attempt %d/%d): %s — retrying in %.1fs",
@@ -207,6 +261,9 @@ class PoliteHttpClient:
 
     def warmup_cookies(self, url: str, headers: dict[str, str] | None = None) -> bool:
         """Hit a landing page once to populate session cookies (e.g., NSE/Chartink)."""
+        host = urlparse(url).netloc
+        if host in self._blocked_hosts:
+            return False
         try:
             resp = self.session.get(
                 url,
@@ -214,6 +271,6 @@ class PoliteHttpClient:
                 timeout=self.cfg.timeout_seconds,
             )
             return resp.status_code == 200
-        except requests.RequestException as exc:
+        except Exception as exc:
             logger.debug("Cookie warmup failed for %s: %s", url, exc)
             return False

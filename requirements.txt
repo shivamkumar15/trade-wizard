@@ -1,4 +1,4 @@
-﻿# Pinned dependency versions (tested on Python 3.11+)
+# Pinned dependency versions (tested on Python 3.11+)
 # yfinance breaks periodically; test after upgrading any pinned version.
 
 requests==2.32.5
@@ -23,4 +23,3 @@ pytest==8.3.4
 
 # Optional headless browser for JS/Cloudflare adapters (`playwright install chromium`)
 # playwright==1.49.1
-

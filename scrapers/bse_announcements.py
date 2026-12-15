@@ -22,6 +22,8 @@ class BSEAnnouncementsClient:
 
     def __init__(self, http: PoliteHttpClient) -> None:
         self.http = http
+        self._consecutive_failures = 0
+        self._circuit_open = False
         self._headers = {
             "Referer": "https://www.bseindia.com/",
             "Origin": "https://www.bseindia.com",
@@ -36,6 +38,8 @@ class BSEAnnouncementsClient:
         as_of: date | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch recent corporate announcements for a 6-digit numeric BSE scrip code."""
+        if self._circuit_open:
+            return []
         code = str(bse_code or "").strip()
         if not code.isdigit():
             return []
@@ -60,6 +64,13 @@ class BSEAnnouncementsClient:
             ttl_hours=6.0,
             check_robots=False,
         )
+        if payload is None:
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= 2:
+                self._circuit_open = True
+                logger.warning("BSE API blocked/unreachable (2 consecutive failures); skipping remaining BSE calls this run.")
+            return []
+        self._consecutive_failures = 0
         if not isinstance(payload, dict) or not payload.get("Table"):
             return []
 

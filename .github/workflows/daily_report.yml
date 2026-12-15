@@ -63,10 +63,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Restore SQLite database cache (historical signals & OHLCV)
+      - name: Restore SQLite database & HTTP cache (historical signals, OHLCV & scrapes)
         uses: actions/cache@v4
         with:
-          path: data/equity_research.db
+          path: |
+            data/equity_research.db
+            cache/http
           key: marc5-db-${{ github.run_id }}
           restore-keys: |
             marc5-db-
