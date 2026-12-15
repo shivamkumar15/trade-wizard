@@ -48,7 +48,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Indian Equity Research Report — {{ run_date }}</title>
+<title>Marc 5 v3.1 — India & US Equity Research — {{ run_date }}</title>
 <style>
   :root {
     --ink: #0f172a; --muted: #475569; --line: #e2e8f0; --bg: #f8fafc; --card: #ffffff;
@@ -105,6 +105,18 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   .tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
   .tab-panel { display: none; }
   .tab-panel.active { display: block; }
+  .market-tabs { display: flex; gap: 10px; margin: 0 0 18px; flex-wrap: wrap; }
+  .market-tab-btn { padding: 10px 18px; border: 1.5px solid #cbd5e1; background: #fff; border-radius: 10px;
+                    cursor: pointer; font-weight: 700; font-size: 13.5px; color: #1e293b; display: inline-flex;
+                    align-items: center; gap: 8px; transition: all 0.15s ease; }
+  .market-tab-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .market-tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); box-shadow: 0 2px 8px rgba(15,76,129,0.22); }
+  .market-panel { display: none; }
+  .market-panel.active { display: block; }
+  .pro-strip { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 12px;
+               margin-top: 8px; font-size: 11.5px; color: #334155; display: flex; flex-wrap: wrap; gap: 12px; }
+  .cadence-note { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 9px 14px;
+                  margin-bottom: 16px; font-size: 12px; color: #1e3a8a; }
   .deep-card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 15px 18px; margin-bottom: 12px; }
   .meta-row { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); margin: 6px 0 8px; }
   .news-list { margin: 6px 0 0 18px; padding: 0; font-size: 12px; }
@@ -117,7 +129,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <body>
 <div class="wrap">
   <div class="hero">
-    <h1>Indian Equity Quantitative Research Report (Marc 5 v3.0 — Research Only)</h1>
+    <h1>Marc 5 v3.1 — India &amp; US Equity Quantitative Research Platform (Research Only)</h1>
     <div class="sub">
       Run Date (IST): <strong>{{ run_date }}</strong> &nbsp;|&nbsp;
       Anchor NSE Session: <strong>{{ session.expected_ohlcv_date.isoformat() }}</strong> &nbsp;|&nbsp;
@@ -125,6 +137,22 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       Mode: <strong>{{ mode_label }}</strong> &nbsp;|&nbsp; Generated: <strong>{{ session.timestamp_ist }}</strong> ({{ session_timing }})
     </div>
   </div>
+
+  <div class="market-tabs" role="tablist" aria-label="Market Selector">
+    <button class="market-tab-btn active" onclick="showMarketTab('market-india', this)">
+      India Equities (NSE / BSE) <span class="badge b-blue">{{ active_count }} active</span>
+    </button>
+    {% if us_market and us_market.enabled %}
+    <button class="market-tab-btn" onclick="showMarketTab('market-us', this)">
+      US Equities (NYSE / NASDAQ · IST Timeline)
+      <span class="badge {% if us_market.timeline.status == 'REGULAR_OPEN' %}b-green{% elif us_market.timeline.status in ('PRE_MARKET','AFTER_HOURS') %}b-amber{% else %}b-gray{% endif %}">
+        {{ us_market.timeline.status_label }}
+      </span>
+    </button>
+    {% endif %}
+  </div>
+
+  <div id="market-india" class="market-panel active">
 
   {% if is_demo %}
   <div class="demo-banner">
@@ -189,6 +217,13 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       VIX: <strong>{{ fmt_num(regime.vix, 2) }}</strong> ·
       Size Mult: <strong>{{ "%.2fx"|format(regime.size_multiplier) }}</strong>
     </div>
+  </div>
+
+  <div class="cadence-note">
+    <strong>Refresh Cadence &amp; Intraday Architecture:</strong>
+    GitHub Pages auto-refreshes via scheduled GitHub Actions (NSE post-close 16:30 IST &amp; US session 19:00 IST) plus on-demand manual triggers.
+    For continuous intraday polling on your own PC/VPS, run <code>python3 main.py --loop-seconds 60</code> (safe free-API floor).
+    True 1-second live tick execution requires a licensed broker WebSocket feed (Zerodha Kite, Dhan, Angel One, Upstox for NSE; Alpaca/Polygon for US).
   </div>
 
   <div class="banner {{ audit_summary.overall_status }}">
@@ -515,6 +550,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         {% if d.is_capital_intensive %}<span class="badge b-blue">Cap-Intensive</span>{% endif %}
         {% if d.is_asset_light %}<span class="badge b-purple">Asset-Light</span>{% endif %}
         {% if d.is_cyclical %}<span class="badge b-amber">Cyclical</span>{% endif %}
+        <span class="badge {% if d.quality_grade in ('A+','A') %}b-green{% elif d.quality_grade == 'B' %}b-blue{% else %}b-amber{% endif %}">Quality {{ d.quality_grade }} ({{ d.quality_score_9 }}/9)</span>
+        <span class="badge b-gray">{{ d.horizon_fit }}</span>
       </div>
       <div>
         <strong>CMP ₹{{ fmt_num(d.cmp, 2) }}</strong> &nbsp;
@@ -542,6 +579,16 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <span>Latest Qtr: <strong>{{ d.f.latest_quarter_label or '—' }}</strong></span>
     </div>
     <div style="font-size:12px;color:#334155;"><strong>Valuation Notes:</strong> {{ d.valuation_justification }}</div>
+    <div class="pro-strip">
+      <span><strong>Pro-Desk Intraday:</strong></span>
+      <span>ADX(14): <strong>{{ fmt_num(d.t.adx_14, 1) }}</strong> (+DI {{ fmt_num(d.t.plus_di_14, 1) }} / -DI {{ fmt_num(d.t.minus_di_14, 1) }})</span>
+      <span>Supertrend: <strong style="color:{% if d.t.supertrend_dir == 'BULLISH' %}#065f46{% elif d.t.supertrend_dir == 'BEARISH' %}#991b1b{% else %}#334155{% endif %};">{{ d.t.supertrend_dir or '—' }}</strong> ({{ fmt_num(d.t.supertrend_level, 2) }})</span>
+      <span>VWAP(20): <strong>{{ fmt_num(d.t.vwap_20, 2) }}</strong> (Z {{ fmt_num(d.t.vwap_zscore, 2) }})</span>
+      <span>TTM Squeeze: <strong>{{ (d.t.ttm_squeeze_status or 'NO_SQUEEZE').replace('_', ' ') }}</strong></span>
+      <span>StochRSI: <strong>{{ fmt_num(d.t.stoch_rsi_14, 1) }}</strong></span>
+      <span>CPR: <strong>{{ fmt_num(d.t.cpr_pivot, 2) }}</strong> (W {{ fmt_num(d.t.cpr_width_pct, 2, suffix='%') }}{% if d.t.is_narrow_cpr %} · <strong>NARROW CPR</strong>{% endif %})</span>
+      <span>Camarilla R3/R4: <strong>{{ fmt_num(d.t.cam_r3, 2) }} / {{ fmt_num(d.t.cam_r4, 2) }}</strong> · S3/S4: <strong>{{ fmt_num(d.t.cam_s3, 2) }} / {{ fmt_num(d.t.cam_s4, 2) }}</strong></span>
+    </div>
     {% if d.news %}
     <ul class="news-list">
       {% for n in d.news %}
@@ -637,6 +684,173 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     {% endif %}
   </div>
 
+  </div><!-- /#market-india -->
+
+  {% if us_market and us_market.enabled %}
+  <div id="market-us" class="market-panel">
+    <div class="regime-bar">
+      <div>
+        <strong>US Session Status (India Investor View):</strong>
+        <span class="badge {% if us_market.timeline.status == 'REGULAR_OPEN' %}b-green{% elif us_market.timeline.status in ('PRE_MARKET','AFTER_HOURS') %}b-amber{% else %}b-gray{% endif %}">
+          {{ us_market.timeline.status_label }}
+        </span>
+        &nbsp;<span style="color:#475569;font-size:12px;">{{ us_market.timeline.tz_regime }} · Source: {{ us_market.source_note }}</span>
+      </div>
+      <div style="font-size:12px;color:#334155;">
+        India: <strong>{{ us_market.timeline.now_ist }}</strong> ·
+        New York: <strong>{{ us_market.timeline.now_ny }}</strong> ·
+        USD/INR: <strong>₹{{ fmt_num(us_market.usdinr, 2) }}</strong>
+      </div>
+    </div>
+
+    <h2>US Market Trading Timeline in IST (DST-Aware)</h2>
+    <div class="card">
+      <table>
+        <thead><tr><th>US Trading Session</th><th>New York Time</th><th>India Standard Time (IST)</th><th>Execution Guidance for Indian Traders</th></tr></thead>
+        <tbody>
+        {% for s in us_market.timeline.schedule %}
+          <tr>
+            <td><strong>{{ s.session }}</strong></td>
+            <td>{{ s.ny_time }}</td>
+            <td><strong>{{ s.ist_time }}</strong></td>
+            <td style="font-size:12px;color:#334155;">{{ s.note }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      <ul class="news-list" style="margin-top:10px;">
+        {% for note in us_market.timeline.india_investor_notes %}
+        <li>{{ note }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+
+    <h2>US Equities Master Leaderboard (Barra Z-Score + Grinold-Kahn E[α])</h2>
+    <div class="card">
+      {% if us_market.stocks %}
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>Ticker</th><th>Company</th><th>Sector</th>
+            <th class="num">CMP ($)</th><th class="num">CMP (₹)</th>
+            <th class="num">P/E</th><th class="num">ROE%</th>
+            <th class="num">F</th><th class="num">V</th><th class="num">T</th>
+            <th class="num">Z</th><th class="num">E[α]</th><th class="num">Comp</th>
+            <th>Valuation</th><th>Bias</th><th class="num">SL / Tgt ($)</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for u in us_market.stocks %}
+          <tr>
+            <td><strong>{{ u.rank }}</strong></td>
+            <td><strong>{{ u.ticker }}</strong></td>
+            <td>{{ u.company_name }}</td>
+            <td>{{ u.sector }}</td>
+            <td class="num">${{ fmt_num(u.cmp_usd, 2) }}</td>
+            <td class="num">₹{{ fmt_num(u.cmp_inr, 0) }}</td>
+            <td class="num">{{ fmt_num(u.pe, 1) }}</td>
+            <td class="num">{{ fmt_num(u.roe, 1) }}</td>
+            <td class="num">{{ fmt_num(u.fundamental_score, 1) }}</td>
+            <td class="num">{{ fmt_num(u.valuation_score, 1) }}</td>
+            <td class="num">{{ fmt_num(u.technical_score, 1) }}</td>
+            <td class="num">{{ fmt_num(u.factor_zscore, 2) }}</td>
+            <td class="num">{{ fmt_num(u.expected_alpha_pct, 2, suffix='%') }}</td>
+            <td class="num"><strong>{{ fmt_num(u.composite_score, 2) }}</strong></td>
+            <td><span class="badge {% if u.valuation_status == 'Undervalued' %}b-green{% elif u.valuation_status == 'Overvalued' %}b-red{% else %}b-blue{% endif %}">{{ u.valuation_status }}</span></td>
+            <td><span class="badge {% if u.bias == 'BUY' %}b-green{% elif u.bias == 'AVOID' %}b-red{% else %}b-gray{% endif %}">{{ u.bias }}</span></td>
+            <td class="num">{% if u.stop_usd %}${{ fmt_num(u.stop_usd, 2) }} / ${{ fmt_num(u.target_usd, 2) }}{% else %}—{% endif %}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <div class="empty-state">No US equities data loaded in this run.</div>
+      {% endif %}
+    </div>
+
+    <h2>US Pro-Desk Intraday, Swing &amp; Long-Term Core Setups</h2>
+    <div class="card">
+      <h3>Top US Intraday Pro Setups (ADX, Supertrend, VWAP Z, TTM Squeeze, Camarilla R3/S3)</h3>
+      {% if us_market.intraday_picks %}
+      <table>
+        <thead>
+          <tr>
+            <th>Ticker</th><th class="num">CMP ($)</th><th class="num">Intra Score</th>
+            <th class="num">ADX(14)</th><th>Supertrend</th><th class="num">VWAP Z</th>
+            <th>TTM Squeeze</th><th class="num">Camarilla S3 / R3 ($)</th><th>CPR</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for u in us_market.intraday_picks %}
+          <tr>
+            <td><strong>{{ u.ticker }}</strong></td>
+            <td class="num">${{ fmt_num(u.cmp_usd, 2) }}</td>
+            <td class="num"><strong>{{ fmt_num(u.intraday_score, 1) }}</strong></td>
+            <td class="num">{{ fmt_num(u.adx_14, 1) }}</td>
+            <td><span class="badge {% if u.supertrend_dir == 'BULLISH' %}b-green{% else %}b-red{% endif %}">{{ u.supertrend_dir }} ({{ fmt_num(u.supertrend_level, 2) }})</span></td>
+            <td class="num">{{ fmt_num(u.vwap_zscore, 2) }}</td>
+            <td>{{ (u.ttm_squeeze_status or 'NO_SQUEEZE').replace('_', ' ') }}</td>
+            <td class="num">${{ fmt_num(u.cam_s3, 2) }} / ${{ fmt_num(u.cam_r3, 2) }}</td>
+            <td>{% if u.is_narrow_cpr %}<span class="badge b-purple">NARROW CPR</span>{% else %}Normal{% endif %}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <div class="empty-state">No US intraday setups available.</div>
+      {% endif %}
+    </div>
+
+    <div class="two-col">
+      <div class="card">
+        <h3>US Short-Term Swing Leaders</h3>
+        {% if us_market.swing_picks %}
+        <table>
+          <thead><tr><th>Ticker</th><th class="num">CMP ($)</th><th class="num">Swing</th><th class="num">RSI(14)</th><th class="num">OU Half-Life</th><th>Bias</th></tr></thead>
+          <tbody>
+          {% for u in us_market.swing_picks %}
+            <tr>
+              <td><strong>{{ u.ticker }}</strong></td>
+              <td class="num">${{ fmt_num(u.cmp_usd, 2) }}</td>
+              <td class="num"><strong>{{ fmt_num(u.swing_score, 1) }}</strong></td>
+              <td class="num">{{ fmt_num(u.rsi_14, 1) }}</td>
+              <td class="num">{{ fmt_num(u.ou_half_life_days, 1, suffix='d') }}</td>
+              <td><span class="badge {% if u.bias == 'BUY' %}b-green{% elif u.bias == 'AVOID' %}b-red{% else %}b-gray{% endif %}">{{ u.bias }}</span></td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        {% else %}
+        <div class="empty-state">No US swing setups available.</div>
+        {% endif %}
+      </div>
+
+      <div class="card">
+        <h3>US Long-Term Core Compounders</h3>
+        {% if us_market.long_term_picks %}
+        <table>
+          <thead><tr><th>Ticker</th><th>Sector</th><th class="num">LT Score</th><th class="num">ROE%</th><th class="num">Rev Gr%</th><th>Valuation</th></tr></thead>
+          <tbody>
+          {% for u in us_market.long_term_picks %}
+            <tr>
+              <td><strong>{{ u.ticker }}</strong></td>
+              <td>{{ u.sector }}</td>
+              <td class="num"><strong>{{ fmt_num(u.lt_score, 1) }}</strong></td>
+              <td class="num">{{ fmt_num(u.roe, 1, suffix='%') }}</td>
+              <td class="num">{{ fmt_num(u.rev_growth_pct, 1, suffix='%') }}</td>
+              <td><span class="badge {% if u.valuation_status == 'Undervalued' %}b-green{% elif u.valuation_status == 'Overvalued' %}b-red{% else %}b-blue{% endif %}">{{ u.valuation_status }}</span></td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        {% else %}
+        <div class="empty-state">No US long-term qualifiers met threshold.</div>
+        {% endif %}
+      </div>
+    </div>
+  </div><!-- /#market-us -->
+  {% endif %}
+
   <div class="disclaimer">
     <strong>Regulatory, ToS &amp; Data-Source Notice:</strong>
     This software and report are generated strictly for <strong>personal educational and quantitative research purposes</strong>.
@@ -650,6 +864,13 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
 </div>
 <script>
+function showMarketTab(id, btn) {
+  document.querySelectorAll('.market-panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.market-tab-btn').forEach(b => b.classList.remove('active'));
+  const el = document.getElementById(id);
+  if (el) el.classList.add('active');
+  if (btn) btn.classList.add('active');
+}
 function showTab(id, btn) {
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -691,6 +912,7 @@ class ReportGenerator:
         session_timing: str = "POST_CLOSE",
         replay_lookahead_warning: bool = False,
         portfolio_bundle: dict[str, Any] | None = None,
+        us_bundle: dict[str, Any] | None = None,
     ) -> dict[str, Path]:
         self.cfg.report_dir.mkdir(parents=True, exist_ok=True)
         audit_map = (
@@ -730,7 +952,11 @@ class ReportGenerator:
                     "surveillance_flag": it["surveillance_flag"],
                     "cmp": it["technicals"].get("cmp") or it["fundamentals"].get("cmp"),
                     "latest_price_date": aud.get("latest_price_date") or "—",
+                    "quality_grade": it.get("quality_grade", "B"),
+                    "quality_score_9": it.get("quality_score_9", 5),
+                    "horizon_fit": it.get("horizon_fit", "Watchlist / Defensive"),
                     "f": it["fundamentals"],
+                    "t": it["technicals"],
                     "news": news_by_tkr.get(tkr, [])[:3],
                 }
             )
@@ -812,6 +1038,7 @@ class ReportGenerator:
             "session_timing": session_timing,
             "replay_lookahead_warning": replay_lookahead_warning,
             "portfolio": portfolio_bundle or {},
+            "us_market": us_bundle or {},
             "active_count": sum(1 for r in ranking_bundle.get("ranking_rows", []) if not r["is_disqualified"]),
             "disqualified_count": len(ranking_bundle.get("disqualified", [])),
             "quarantined_count": sum(1 for a in audit_map.values() if a.get("overall_status") == "QUARANTINED"),
@@ -848,7 +1075,7 @@ class ReportGenerator:
 
     def _render_markdown(self, ctx: dict[str, Any]) -> str:
         lines: list[str] = [
-            f"# Indian Equity Quantitative Research Report (Marc 5 v3.0 — Research Only) — {ctx['run_date']}",
+            f"# Indian Equity Quantitative Research Report (Marc 5 v3.1 — Research Only) — {ctx['run_date']}",
             "",
             f"- **Mode:** {ctx['mode_label']}",
             f"- **Anchor NSE Session:** {ctx['session'].expected_ohlcv_date.isoformat()} ({ctx['session'].session_label})",
@@ -969,6 +1196,27 @@ class ReportGenerator:
                 lines.append(
                     f"| {ex['ticker']} | {ex['category']} | {ex['freshness_status']} | "
                     f"{_fmt_num(ex['confidence_score'], 1)} | {ex['reason']} |"
+                )
+            lines.append("")
+
+        usm = ctx.get("us_market") or {}
+        if usm.get("enabled") and usm.get("stocks"):
+            tl = usm.get("timeline") or {}
+            lines.append("## US Equities (NYSE / NASDAQ — India Investor IST Timeline)")
+            lines.append(
+                f"- **US Status:** {tl.get('status_label', '—')} ({tl.get('tz_regime', '')}) | "
+                f"**USD/INR:** ₹{_fmt_num(usm.get('usdinr'), 2)} | **Source:** {usm.get('source_note', '')}"
+            )
+            for s in tl.get("schedule") or []:
+                lines.append(f"  - **{s['session']}:** {s['ny_time']} NY = **{s['ist_time']}**")
+            lines.append("| # | Ticker | Sector | CMP ($) | CMP (₹) | Z | E[α] | Comp | Bias | ADX | Supertrend |")
+            lines.append("|---:|---|---|---:|---:|---:|---:|---:|---|---:|---|")
+            for u in usm["stocks"][:10]:
+                lines.append(
+                    f"| {u['rank']} | {u['ticker']} | {u['sector']} | ${_fmt_num(u['cmp_usd'], 2)} | "
+                    f"₹{_fmt_num(u.get('cmp_inr'), 0)} | {_fmt_num(u.get('factor_zscore'), 2)} | "
+                    f"{_fmt_num(u.get('expected_alpha_pct'), 2, suffix='%')} | {_fmt_num(u.get('composite_score'), 2)} | "
+                    f"{u.get('bias', 'HOLD')} | {_fmt_num(u.get('adx_14'), 1)} | {u.get('supertrend_dir', '—')} |"
                 )
             lines.append("")
 

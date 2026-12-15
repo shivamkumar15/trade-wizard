@@ -28,6 +28,7 @@ import pandas as pd
 
 from config import AnalysisConfig, VALUATION_FAIR_MIN, VALUATION_UNDERVALUED_MIN
 from db import DatabaseManager
+from intraday_pro import compute_pro_intraday_suite
 from quant_models import (
     amihud_illiquidity,
     corwin_schultz_spread,
@@ -444,6 +445,82 @@ def score_fundamentals_absolute(fund: dict[str, Any], *, is_lender_bfsi: bool, i
 
     total = 0.30 * prof_pillar + 0.30 * growth_pillar + 0.25 * health_pillar + 0.15 * gov_pillar
     return round(float(np.clip(total, 0.0, 100.0)), 2)
+
+
+
+
+def compute_quality_and_horizon_fit(
+    fund: dict[str, Any],
+    *,
+    is_lender_bfsi: bool,
+    f_score: float,
+    v_score: float,
+    t_score: float,
+) -> dict[str, Any]:
+    """Compute Piotroski-style 9-point Fundamental Quality Grade and Long-Term vs Short-Term Horizon Fit."""
+    pts = 0
+    checks = 0
+    def _chk(cond: bool | None) -> None:
+        nonlocal pts, checks
+        if cond is None:
+            return
+        checks += 1
+        if cond:
+            pts += 1
+
+    roe = fund.get("roe")
+    roce = fund.get("roce")
+    rev_g = fund.get("revenue_cagr_3y")
+    prof_g = fund.get("profit_cagr_3y")
+    q_prof = fund.get("qtr_profit_yoy_pct")
+    pledge = fund.get("promoter_pledge_pct")
+    de = fund.get("debt_to_equity")
+    ocf = fund.get("operating_cash_flow")
+    fcf = fund.get("free_cash_flow")
+    ic = fund.get("interest_coverage")
+
+    _chk(float(roe) >= 15.0 if is_valid_number(roe) else None)
+    _chk(float(rev_g) >= 10.0 if is_valid_number(rev_g) else None)
+    _chk(float(prof_g) >= 12.0 if is_valid_number(prof_g) else None)
+    _chk(float(q_prof) > 0.0 if is_valid_number(q_prof) else None)
+    _chk(float(pledge) <= 5.0 if is_valid_number(pledge) else None)
+
+    if is_lender_bfsi:
+        gnpa = fund.get("gnpa_pct")
+        nnpa = fund.get("nnpa_pct")
+        _chk(float(gnpa) <= 3.0 if is_valid_number(gnpa) else None)
+        _chk(float(nnpa) <= 1.0 if is_valid_number(nnpa) else None)
+    else:
+        _chk(float(roce) >= 15.0 if is_valid_number(roce) else None)
+        _chk(float(de) <= 0.8 if is_valid_number(de) else None)
+        _chk(float(ocf) > 0.0 if is_valid_number(ocf) else None)
+        _chk((float(fcf) > 0.0) if is_valid_number(fcf) else (float(ic) >= 4.0 if is_valid_number(ic) else None))
+
+    ratio = (pts / checks) if checks > 0 else 0.5
+    score_9 = int(round(ratio * 9))
+    if score_9 >= 8:
+        grade = "A+"
+    elif score_9 >= 7:
+        grade = "A"
+    elif score_9 >= 5:
+        grade = "B"
+    elif score_9 >= 3:
+        grade = "C"
+    else:
+        grade = "D"
+
+    lt_ok = f_score >= 62.0 and v_score >= 48.0 and score_9 >= 6
+    st_ok = t_score >= 60.0
+    if lt_ok and st_ok:
+        fit = "Dual Horizon (Long-Term Core + Short-Term Swing)"
+    elif lt_ok:
+        fit = "Long-Term Core Investment"
+    elif st_ok:
+        fit = "Short-Term Swing / Intraday Tactical"
+    else:
+        fit = "Watchlist / Defensive"
+
+    return {"quality_score_9": score_9, "quality_grade": grade, "horizon_fit": fit}
 
 
 def score_technicals_absolute(tech: dict[str, Any]) -> float:
@@ -864,6 +941,7 @@ class EquityAnalysisEngine:
         kyle_lam = kyles_lambda_proxy(open_s, close, vol, window=20)
         ofi = order_flow_imbalance_proxy(high, low, close, vol, window=10)
         ou = ornstein_uhlenbeck_stats(close, window=60)
+        pro_intra = compute_pro_intraday_suite(df)
 
         def _r(val: Any, nd: int = 2) -> float | None:
             return round(float(val), nd) if (val is not None and pd.notna(val) and math.isfinite(float(val))) else None
@@ -914,4 +992,5 @@ class EquityAnalysisEngine:
             "ofi_proxy": ofi,
             "ou_half_life_days": ou["ou_half_life_days"],
             "ou_zscore": ou["ou_zscore"],
+            **pro_intra,
         }

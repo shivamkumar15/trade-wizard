@@ -292,7 +292,26 @@ def _score_intraday_technical(tech: dict[str, Any]) -> float:
     m_den = sum(w for v, w in micro_parts if v is not None)
     micro_s = (m_num / m_den) if m_den > 0 else 50.0
 
-    raw = 0.25 * pos_score + 0.25 * impulse + 0.18 * vol_s + 0.08 * gap_s + 0.08 * rng_s + 0.16 * micro_s
+    # 6. Pro-Desk Intraday Suite (ADX/+DI/-DI, Supertrend, VWAP Z-Score, TTM Squeeze / Narrow CPR)
+    st_dir = tech.get("supertrend_dir")
+    st_s = 76.0 if st_dir == "BULLISH" else (24.0 if st_dir == "BEARISH" else None)
+    adx_v = tech.get("adx_14")
+    pdi = tech.get("plus_di_14")
+    mdi = tech.get("minus_di_14")
+    adx_s = None
+    if is_valid_number(adx_v) and is_valid_number(pdi) and is_valid_number(mdi):
+        if float(adx_v) >= 25.0:
+            adx_s = 78.0 if float(pdi) > float(mdi) else 22.0
+        else:
+            adx_s = 50.0
+    vwap_s = linear_scale(tech.get("vwap_zscore"), -2.0, 2.0)
+    sq_bonus = 4.0 if (tech.get("ttm_squeeze_status") == "SQUEEZE_FIRED" or tech.get("is_narrow_cpr")) else 0.0
+    pro_parts = [(st_s, 0.40), (adx_s, 0.35), (vwap_s, 0.25)]
+    p_num = sum(v * w for v, w in pro_parts if v is not None)
+    p_den = sum(w for v, w in pro_parts if v is not None)
+    pro_s = float(np.clip((p_num / p_den) + (sq_bonus if impulse >= 50.0 else -sq_bonus), 0.0, 100.0)) if p_den > 0 else 50.0
+
+    raw = 0.22 * pos_score + 0.22 * impulse + 0.16 * vol_s + 0.07 * gap_s + 0.07 * rng_s + 0.12 * micro_s + 0.14 * pro_s
     return round(float(np.clip(raw, 0.0, 100.0)), 2)
 
 

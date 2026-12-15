@@ -46,6 +46,7 @@ from nse_calendar import MarketSessionInfo, resolve_market_session, today_ist
 from portfolio import PortfolioRiskEngine, load_current_holdings_csv
 from ranker import RankingEngine
 from report_generator import ReportGenerator
+from us_market import USMarketAnalyzer
 from tracker import SignalOutcomeTracker
 
 
@@ -126,7 +127,7 @@ def _derive_session_timing(session: MarketSessionInfo) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="indian-equity-pipeline",
-        description="End-to-end Indian Equities (NSE/BSE) Quantitative Research Pipeline v3.0 (Research Only)",
+        description="End-to-end Indian Equities (NSE/BSE) Quantitative Research Pipeline v3.1 (Research Only)",
     )
     p.add_argument("--demo", action="store_true", help="Run offline with strictly fictional SAMPLE_* test fixtures.")
     p.add_argument(
@@ -192,6 +193,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--alert-webhook", default=None, help="Optional webhook URL notified on FAILED_AUDIT or ingest abort.")
     p.add_argument("--strict", action="store_true", help="Exit with code 2 if Gate B status is FAILED_AUDIT.")
+    p.add_argument("--no-us", action="store_true", help="Skip US Equities tab analysis (enabled by default).")
+    p.add_argument("--us-tickers", default=None, help="Comma-separated US tickers override (e.g. AAPL,MSFT,NVDA).")
+    p.add_argument("--loop-seconds", type=int, default=0, help="Local continuous refresh loop interval in seconds (safe floor: 60s for free feeds; 1s streaming requires broker WebSockets).")
     p.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
     return p
 
@@ -291,7 +295,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 )
 
         log.info(
-            "Pipeline v3.0 start | run_date=%s (IST) | session=%s | expected_ohlcv=%s | replay=%s",
+            "Pipeline v3.1 start | run_date=%s (IST) | session=%s | expected_ohlcv=%s | replay=%s",
             run_date,
             prelim_session.session_label,
             prelim_session.expected_ohlcv_date.isoformat(),
@@ -451,7 +455,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 {
                     "run_id": f"{run_date}_{uuid.uuid4().hex[:8]}",
                     "run_date": run_date,
-                    "model_version": "marc5-v3.0",
+                    "model_version": "marc5-v3.1",
                     "mode": str(etl_meta.get("mode") or "live"),
                     "params_json": json.dumps(
                         {
@@ -471,6 +475,17 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 }
             ],
         )
+
+        # Phase 4.5: US Equities Tab (NYSE/NASDAQ + DST-aware IST Trading Timeline)
+        us_bundle: dict[str, object] | None = None
+        if not getattr(args, "no_us", False):
+            try:
+                us_list = [t.strip().upper() for t in args.us_tickers.split(",") if t.strip()] if getattr(args, "us_tickers", None) else None
+                us_bundle = USMarketAnalyzer(tickers=us_list).run(demo=bool(args.demo))
+                log.info("Phase 4.5 US Market analyzed %d US equities (%s).", len(us_bundle.get("stocks") or []), us_bundle.get("source_note"))
+            except Exception as exc:
+                log.warning("US Market module skipped due to error: %s", exc)
+                us_bundle = None
 
         # Phase 5: Report Generation
         news_df = db.fetch_table("news_catalysts", tickers=run_tickers)
@@ -493,6 +508,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             session_timing=session_timing,
             replay_lookahead_warning=replay_lookahead_warning,
             portfolio_bundle=portfolio_bundle,
+            us_bundle=us_bundle,
         )
         log.info("Reports ready: HTML=%s | MD=%s", out_files["html"], out_files["markdown"])
 
@@ -513,7 +529,30 @@ def run_pipeline(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    return run_pipeline(args)
+    loop_sec = int(getattr(args, "loop_seconds", 0) or 0)
+    if loop_sec <= 0:
+        return run_pipeline(args)
+    safe_sec = max(60, loop_sec)
+    if loop_sec < 60:
+        print(
+            f"[Marc 5] Clamping --loop-seconds={loop_sec}s to safe free-API floor of 60s "
+            "(true 1-second tick updates require a broker WebSocket feed: Zerodha Kite / Dhan / Upstox / Alpaca).",
+            file=sys.stderr,
+        )
+    cycle = 0
+    while True:
+        cycle += 1
+        try:
+            rc = run_pipeline(args)
+            print(f"[Marc 5] Continuous loop cycle #{cycle} finished (rc={rc}). Next refresh in {safe_sec}s (Ctrl+C to stop).", file=sys.stderr)
+        except KeyboardInterrupt:
+            print("\n[Marc 5] Continuous loop stopped by user.", file=sys.stderr)
+            return 0
+        try:
+            time.sleep(safe_sec)
+        except KeyboardInterrupt:
+            print("\n[Marc 5] Continuous loop stopped by user.", file=sys.stderr)
+            return 0
 
 
 if __name__ == "__main__":
