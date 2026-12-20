@@ -27,12 +27,12 @@ from analyzer import (
 )
 from audit_gate import FinalAuditGate
 from chart_analyst import LiveChartAnalyst, _scrub_secret
-from config import PipelineConfig
+from config import PipelineConfig, ScoringConfig
 from db import DatabaseManager
 from demo_data import generate_demo_bundle
 from main import main as cli_main
 from nse_calendar import check_calendar_coverage, resolve_market_session
-from ranker import RankingEngine, compute_net_risk_reward, compute_shrink_factor, shrink_to_neutral
+from ranker import RankingEngine, _calibrate_scores, _score_intraday_technical, compute_net_risk_reward, compute_shrink_factor, shrink_to_neutral
 from report_generator import ReportGenerator
 from scrapers.normalize import classify_financial_type, sanitize_http_url
 from scrapers.yfinance_client import YFinanceClient
@@ -184,6 +184,50 @@ class TestPipelineV2Fixes(unittest.TestCase):
         self.assertLess(sh_lo, 0.5)
         self.assertLess(shrink_to_neutral(92.0, sh_lo), 72.0)
         self.assertGreater(shrink_to_neutral(10.0, sh_lo), 28.0)
+
+    # 4b. Perfect intraday setup scores 100; calibration stretches best->100, no-op on tiny spread
+    def test_intraday_perfect_score_and_calibration(self) -> None:
+        perfect = {
+            "cmp": 510.0, "prev_day_high": 495.0, "prev_day_low": 486.0, "ema_20": 485.0,
+            "rsi_14": 62.0, "macd_hist": 5.0, "gap_pct": 0.8, "intraday_range_14d_pct": 3.6,
+            "volume_ratio": 2.2, "supertrend_dir": "BULLISH", "adx_14": 30.0,
+            "plus_di_14": 30.0, "minus_di_14": 15.0, "vwap_zscore": 2.0,
+            "ofi_proxy": 0.55, "corwin_schultz_bps": 8.0, "ou_half_life_days": 5.0,
+            "ou_zscore": -2.0, "ttm_squeeze_status": "SQUEEZE_FIRED",
+        }
+        self.assertEqual(_score_intraday_technical(perfect), 100.0)
+        # Missing indicators score neutral, not bearish
+        sparse = {"cmp": 510.0, "prev_day_high": 495.0, "prev_day_low": 486.0}
+        self.assertGreater(_score_intraday_technical(sparse), 50.0)
+        self.assertEqual(_calibrate_scores([50.0, 60.0, 70.0]), [0.0, 50.0, 100.0])
+        self.assertEqual(_calibrate_scores([60.0, 61.0]), [60.0, 61.0])
+        self.assertEqual(_calibrate_scores([60.0, 61.0, 62.0]), [60.0, 61.0, 62.0])
+
+    # 4c. Swing ranking follows intraday-tech blend (walk-forward winner), not just absolute tech
+    def test_swing_score_uses_intraday_tech_blend(self) -> None:
+        from analyzer import MarketRegime
+
+        def _bundle(cmp_v, pdh, pdl, ema, rsi, mh, gap, vr):
+            tech = {
+                "cmp": cmp_v, "prev_day_high": pdh, "prev_day_low": pdl, "ema_20": ema,
+                "sma_50": ema - 15.0, "rsi_14": rsi, "macd_hist": mh, "gap_pct": gap,
+                "intraday_range_14d_pct": 3.0, "volume_ratio": vr, "atr_14": 10.0,
+                "support_level": cmp_v - 20.0, "resistance_level": cmp_v + 20.0,
+                "trend_signal": "Uptrend", "avg_volume_20d": 1_000_000.0, "avg_turnover_cr": 50.0,
+            }
+            row = {"fundamental_score": 60.0, "valuation_score": 60.0, "technical_score": 60.0,
+                   "data_confidence": 90.0, "field_completeness_pct": 90.0, "event_risk_flag": None}
+            item = {"technicals": tech, "surveillance_flag": "NONE", "is_fno_eligible": True}
+            return {"item": item, "row": row, "raw_ch_adj": 0.0, "applied_chart": False, "audit": {}}
+
+        meta = {
+            "HI_F": _bundle(500.0, 495.0, 486.0, 485.0, 62.0, 2.0, 0.8, 2.2),
+            "LO_F": _bundle(470.0, 495.0, 486.0, 485.0, 40.0, -2.0, -1.0, 0.8),
+        }
+        eng = RankingEngine(ScoringConfig(), db=None)
+        regime = MarketRegime("RISK_ON_BULL", None, None, None, 15.0, 0.0, 1.0, "test")
+        rows = {r["ticker"]: r for r in eng._build_swing_list("2026-12-07", meta, regime)}
+        self.assertGreater(rows["HI_F"]["score"], rows["LO_F"]["score"])
 
     # 5. Circular same-vendor cross-check rejected (yfinance vs yfinance)
     def test_circular_same_vendor_price_check_flagged(self) -> None:
@@ -1194,7 +1238,7 @@ class TestPipelineV2Fixes(unittest.TestCase):
         try:
             mr = db.fetch_table("model_runs")
             self.assertGreaterEqual(len(mr), 1)
-            self.assertEqual(str(mr["model_version"].iloc[-1]), "marc5-v3.0")
+            self.assertEqual(str(mr["model_version"].iloc[-1]), "marc5-v3.1")
         finally:
             db.close()
 
