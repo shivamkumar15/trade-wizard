@@ -167,8 +167,8 @@ class NSEBhavcopyClient:
             logger.warning("Could not parse Bhavcopy for %s: %s", day.isoformat(), exc)
             return None
 
-    def fetch_fno_eligible_symbols(self) -> set[str] | None:
-        """Auto-fetch live NSE F&O permitted symbol list (`fo_mktlots.csv`). Returns None on failure."""
+    def fetch_fno_lot_sizes(self) -> dict[str, int] | None:
+        """Auto-fetch live NSE F&O permitted symbols AND current lot sizes from `fo_mktlots.csv`."""
         raw = self.http.get_text(
             NSE_FNO_MKTLOTS_URL,
             delay_range=self.http.cfg.nse_delay_range,
@@ -179,7 +179,7 @@ class NSEBhavcopyClient:
         if not raw or "SYMBOL" not in raw.upper():
             return None
         try:
-            symbols: set[str] = set()
+            lot_map: dict[str, int] = {}
             for line in raw.splitlines():
                 parts = [c.strip() for c in line.split(",")]
                 if len(parts) < 2:
@@ -189,13 +189,24 @@ class NSEBhavcopyClient:
                     continue
                 if "UNDERLYING" in parts[0].upper() or "DERIVATIVES" in parts[0].upper():
                     continue
-                symbols.add(normalize_ticker(cand))
-            if symbols:
-                logger.info("Auto-loaded %d F&O-eligible symbols from live NSE fo_mktlots.csv", len(symbols))
-                return symbols
+                lot_val = 0
+                for tok in parts[2:]:
+                    f = clean_float(tok)
+                    if f is not None and f >= 1:
+                        lot_val = int(round(f))
+                        break
+                lot_map[normalize_ticker(cand)] = lot_val
+            if lot_map:
+                logger.info("Auto-loaded %d F&O symbols & lot sizes from live NSE fo_mktlots.csv", len(lot_map))
+                return lot_map
         except Exception as exc:
             logger.warning("Could not parse NSE fo_mktlots.csv: %s", exc)
         return None
+
+    def fetch_fno_eligible_symbols(self) -> set[str] | None:
+        """Auto-fetch live NSE F&O permitted symbol list (`fo_mktlots.csv`). Returns None on failure."""
+        lots = self.fetch_fno_lot_sizes()
+        return set(lots.keys()) if lots is not None else None
 
     def fetch_fno_ban_list(self, as_of: date | None = None) -> set[str] | None:
         """Auto-fetch daily NSE F&O ban list (`fo_secban.csv`). Returns None if unavailable, set() if empty."""

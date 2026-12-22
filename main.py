@@ -46,7 +46,7 @@ from nse_calendar import MarketSessionInfo, resolve_market_session, today_ist
 from portfolio import PortfolioRiskEngine, load_current_holdings_csv
 from ranker import RankingEngine
 from report_generator import ReportGenerator
-from us_market import USMarketAnalyzer
+from ipo_analyzer import IPOAnalyzer
 from tracker import SignalOutcomeTracker
 
 
@@ -127,7 +127,7 @@ def _derive_session_timing(session: MarketSessionInfo) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="indian-equity-pipeline",
-        description="End-to-end Indian Equities (NSE/BSE) Quantitative Research Pipeline v3.1 (Research Only)",
+        description="Marc 5 v4.0 — Streamlined Indian Equities (Swing, Long-Term & IPO) Research Pipeline",
     )
     p.add_argument("--demo", action="store_true", help="Run offline with strictly fictional SAMPLE_* test fixtures.")
     p.add_argument(
@@ -156,7 +156,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--backup-db", type=Path, default=None, help="Write an atomic online backup of SQLite DB before exiting.")
     p.add_argument("--output-dir", type=Path, default=None, help="Directory for generated HTML/MD reports.")
     p.add_argument("--report-stem", default=None, help="Output filename stem (default: equity_report_<run_date>).")
-    p.add_argument("--enrich-optional", action="store_true", help="Enable optional Trendlyne/Moneycontrol/TradingView adapters.")
+    p.add_argument("--ipo-csv", type=Path, default=None, help="Optional Indian Mainboard/SME IPO watchlist CSV (default: data/ipos_watchlist.csv).")
     p.add_argument(
         "--chart-all",
         action="store_true",
@@ -193,8 +193,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--alert-webhook", default=None, help="Optional webhook URL notified on FAILED_AUDIT or ingest abort.")
     p.add_argument("--strict", action="store_true", help="Exit with code 2 if Gate B status is FAILED_AUDIT.")
-    p.add_argument("--no-us", action="store_true", help="Skip US Equities tab analysis (enabled by default).")
-    p.add_argument("--us-tickers", default=None, help="Comma-separated US tickers override (e.g. AAPL,MSFT,NVDA).")
     p.add_argument("--loop-seconds", type=int, default=0, help="Local continuous refresh loop interval in seconds (safe floor: 60s for free feeds; 1s streaming requires broker WebSockets).")
     p.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
     return p
@@ -215,6 +213,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         cfg.surveillance_csv = args.surveillance_csv
     if args.pledge_csv:
         cfg.pledge_csv = args.pledge_csv
+    if getattr(args, "ipo_csv", None):
+        cfg.ipo_csv = args.ipo_csv
     if args.no_cache:
         cfg.scraping = replace(cfg.scraping, enable_disk_cache=False)
     if args.alert_webhook:
@@ -295,7 +295,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 )
 
         log.info(
-            "Pipeline v3.1 start | run_date=%s (IST) | session=%s | expected_ohlcv=%s | replay=%s",
+            "Pipeline v4.0 start | run_date=%s (IST) | session=%s | expected_ohlcv=%s | replay=%s",
             run_date,
             prelim_session.session_label,
             prelim_session.expected_ohlcv_date.isoformat(),
@@ -322,7 +322,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 watchlist_csv=args.watchlist,
                 limit=args.limit,
                 demo=bool(args.demo),
-                enable_optional_adapters=bool(args.enrich_optional),
                 anchor_session_date=prelim_session.expected_ohlcv_date.isoformat(),
                 resume=bool(args.resume),
             )
@@ -412,6 +411,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
             chart_rows=chart_rows,
             regime=regime,
             session_timing=session_timing,
+            fno_lot_sizes=etl_meta.get("fno_lot_sizes"),
+            event_calendar=etl_meta.get("event_calendar"),
         )
 
         # Forward-Return Signal Outcome Tracker (net of costs, 1-bar intraday, gap-realistic stops)
@@ -421,7 +422,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             cost_swing_pct=cfg.scoring.roundtrip_cost_swing_pct,
             min_sample_size=cfg.scoring.min_tracker_sample_size,
         )
-        outcome_bundle = tracker.evaluate_all(as_of_date=expected_iso, benchmark_df=bench_df)
+        outcome_bundle = tracker.evaluate_all(as_of_date=expected_iso, benchmark_df=bench_df, max_hold_bars_swing=cfg.scoring.max_swing_hold_days)
 
         # Gate B: Pre-Report Internal Consistency Check (8 checks, standalone reference math)
         gate_b = FinalAuditGate(cfg)
@@ -455,7 +456,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 {
                     "run_id": f"{run_date}_{uuid.uuid4().hex[:8]}",
                     "run_date": run_date,
-                    "model_version": "marc5-v3.1",
+                    "model_version": "marc5-v4.0",
                     "mode": str(etl_meta.get("mode") or "live"),
                     "params_json": json.dumps(
                         {
@@ -476,16 +477,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
             ],
         )
 
-        # Phase 4.5: US Equities Tab (NYSE/NASDAQ + DST-aware IST Trading Timeline)
-        us_bundle: dict[str, object] | None = None
-        if not getattr(args, "no_us", False):
-            try:
-                us_list = [t.strip().upper() for t in args.us_tickers.split(",") if t.strip()] if getattr(args, "us_tickers", None) else None
-                us_bundle = USMarketAnalyzer(tickers=us_list).run(demo=bool(args.demo))
-                log.info("Phase 4.5 US Market analyzed %d US equities (%s).", len(us_bundle.get("stocks") or []), us_bundle.get("source_note"))
-            except Exception as exc:
-                log.warning("US Market module skipped due to error: %s", exc)
-                us_bundle = None
+        # Phase 4.5: Indian IPO Analysis (NSE/BSE Mainboard & SME)
+        ipo_bundle = IPOAnalyzer().run(
+            run_date=run_date,
+            ipo_csv=cfg.ipo_csv,
+            demo=bool(args.demo),
+        )
+        log.info("Phase 4.5 IPO Analysis evaluated %d Indian IPO(s) (%s).", ipo_bundle.get("total", 0), ipo_bundle.get("source_label"))
 
         # Phase 5: Report Generation
         news_df = db.fetch_table("news_catalysts", tickers=run_tickers)
@@ -508,7 +506,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             session_timing=session_timing,
             replay_lookahead_warning=replay_lookahead_warning,
             portfolio_bundle=portfolio_bundle,
-            us_bundle=us_bundle,
+            ipo_bundle=ipo_bundle,
         )
         log.info("Reports ready: HTML=%s | MD=%s", out_files["html"], out_files["markdown"])
 

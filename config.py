@@ -22,6 +22,8 @@ LOG_DIR = BASE_DIR / "logs"
 DEFAULT_NIFTY50_CSV = DATA_DIR / "default_nifty50.csv"
 NSE_HOLIDAYS_JSON = DATA_DIR / "nse_holidays.json"
 INDIA_FLAGS_CSV = DATA_DIR / "india_market_flags.csv"
+EVENT_CALENDAR_JSON = DATA_DIR / "event_calendar.json"
+IPO_WATCHLIST_CSV = DATA_DIR / "ipos_watchlist.csv"
 
 # Single source of truth for valuation thresholds (shared by analyzer.py & audit_gate.py)
 VALUATION_UNDERVALUED_MIN: float = 62.0
@@ -313,7 +315,16 @@ class ScoringConfig:
     sell_rsi_min: float = 28.0
     sell_rsi_max: float = 50.0
     buy_rsi_min: float = 48.0
-    buy_rsi_max: float = 74.0
+    buy_rsi_max: float = 72.0
+
+    # Hard Swing reliability guardrails (v4.0)
+    max_swing_1d_jump_pct: float = 6.0     # Block chasing single-day news spikes (> +6% 1D)
+    max_swing_vwap_z: float = 2.2          # Block extreme VWAP overextension
+    max_entry_gap_pct: float = 1.5         # Cancel next-day entry if 09:15 open gaps > 1.5% past entry
+    max_target_gap_consumed: float = 0.40  # Cancel if open gap already consumes > 40% of target distance
+    max_open_swing_positions: int = 5      # Portfolio-level cap on concurrent open swing trades
+    max_swing_hold_days: int = 15          # Time-stop for flat/stalled swing trades
+    fno_margin_pct: float = 22.0           # Conservative NSE SPAN + exposure margin % for F&O shorts
 
     # Gate B graded warning thresholds (avoid alert fatigue on 1 minor warn!)
     review_warn_ratio_threshold: float = 0.25
@@ -332,6 +343,8 @@ class PipelineConfig:
     scoring: ScoringConfig = field(default_factory=ScoringConfig)
     holidays_file: Path = NSE_HOLIDAYS_JSON
     flags_csv: Path = INDIA_FLAGS_CSV
+    event_calendar_file: Path = EVENT_CALENDAR_JSON
+    ipo_csv: Path = IPO_WATCHLIST_CSV
     pledge_csv: Path | None = None
     surveillance_csv: Path | None = None
     report_dir: Path = REPORT_DIR

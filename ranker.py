@@ -58,6 +58,21 @@ def shrink_to_neutral(raw_score: float, shrink_factor: float) -> float:
     return round(float(np.clip(50.0 + (raw_score - 50.0) * shrink_factor, 0.0, 100.0)), 2)
 
 
+def _calibrate_scores(values: list[float]) -> list[float]:
+    """Stretch a cross-section onto 0–100 (best=100, weakest=0), preserving order & relative gaps.
+
+    Monotonic, so ranks/predictions are unchanged — it only removes the
+    compression that capped every score near ~60. Returns the input unchanged
+    when there are <3 values or <5 pts of spread (no discrimination to claim).
+    """
+    if len(values) < 3:
+        return list(values)
+    lo, hi = float(min(values)), float(max(values))
+    if hi - lo < 5.0:
+        return list(values)
+    return [round(float(np.clip((v - lo) / (hi - lo) * 100.0, 0.0, 100.0)), 2) for v in values]
+
+
 def compute_event_risk_flag(
     item: dict[str, Any],
     run_date: str,
@@ -233,24 +248,33 @@ def _score_intraday_technical(tech: dict[str, Any]) -> float:
     rng_14 = tech.get("intraday_range_14d_pct")
     vr = tech.get("volume_ratio")
 
-    # 1. PDH/PDL range placement (30%)
+    # 1. PDH/PDL range placement — full 0-100 range (breakout above PDH = 100)
     pos_score = 50.0
     if is_valid_number(cmp_v) and is_valid_number(pdh) and is_valid_number(pdl):
         c, h, l = float(cmp_v), float(pdh), float(pdl)
         if c > h:
-            pos_score = 88.0
+            pos_score = 100.0
         elif c < l:
-            pos_score = 14.0
+            pos_score = 5.0
         elif h > l:
-            pos_score = float(np.clip(20.0 + ((c - l) / (h - l)) * 60.0, 15.0, 82.0))
+            pos_score = float(np.clip(15.0 + ((c - l) / (h - l)) * 85.0, 15.0, 100.0))
 
-    # 2. Short-term directional impulse: EMA20 + RSI14 + MACD hist (30%)
-    e20_s = 78.0 if (is_valid_number(cmp_v) and is_valid_number(ema20) and float(cmp_v) > float(ema20)) else 24.0
-    rsi_s = linear_scale(rsi, 28.0, 72.0)
-    rsi_v = rsi_s if rsi_s is not None else 50.0
-    if is_valid_number(rsi) and float(rsi) > 76.0:
-        rsi_v = max(35.0, 68.0 - (float(rsi) - 76.0) * 3.0)
-    mh_s = 76.0 if (is_valid_number(macd_h) and float(macd_h) > 0) else (24.0 if (is_valid_number(macd_h) and float(macd_h) < 0) else 50.0)
+    # 2. Short-term directional impulse: EMA20 distance + RSI14 + MACD hist (30%)
+    # Missing indicator (short history) scores neutral 50 — never penalized as bearish.
+    e20_s = 50.0
+    if is_valid_number(cmp_v) and is_valid_number(ema20) and float(ema20) > 0:
+        scaled = linear_scale((float(cmp_v) - float(ema20)) / float(ema20) * 100.0, -2.0, 2.0)
+        e20_s = scaled if scaled is not None else 50.0
+    rsi_v = 50.0
+    if is_valid_number(rsi):
+        # Peak at RSI 62 (strong but not exhausted); fades symmetrically, extra fade >80
+        rsi_v = float(np.clip(100.0 - abs(float(rsi) - 62.0) * 2.4, 0.0, 100.0))
+        if float(rsi) > 80.0:
+            rsi_v *= 0.7
+    mh_s = 50.0
+    if is_valid_number(macd_h) and is_valid_number(cmp_v) and float(cmp_v) > 0:
+        scaled = linear_scale(float(macd_h) / float(cmp_v) * 100.0, -0.4, 0.4)
+        mh_s = scaled if scaled is not None else 50.0
     impulse = 0.40 * e20_s + 0.35 * rsi_v + 0.25 * mh_s
 
     # 3. Relative volume aligned with directional bias (20%) — explicit `is not None`!
@@ -264,13 +288,13 @@ def _score_intraday_technical(tech: dict[str, Any]) -> float:
     if is_valid_number(gap_pct):
         g = float(gap_pct)
         if 0.15 <= g <= 1.6:
-            gap_s = 75.0
+            gap_s = 100.0
         elif -1.6 <= g <= -0.15:
-            gap_s = 28.0
+            gap_s = 25.0
         elif g > 2.8:
-            gap_s = 42.0  # Gap-up exhaustion risk
+            gap_s = 40.0  # Gap-up exhaustion risk
         elif g < -2.8:
-            gap_s = 38.0  # Gap-down capitulation risk
+            gap_s = 35.0  # Gap-down capitulation risk
 
     # 5. Tradable daily range & Microstructure alpha (OFI + Corwin-Schultz spread + OU reversion)
     rng_sc = linear_scale(rng_14, 0.9, 3.6)
@@ -294,14 +318,14 @@ def _score_intraday_technical(tech: dict[str, Any]) -> float:
 
     # 6. Pro-Desk Intraday Suite (ADX/+DI/-DI, Supertrend, VWAP Z-Score, TTM Squeeze / Narrow CPR)
     st_dir = tech.get("supertrend_dir")
-    st_s = 76.0 if st_dir == "BULLISH" else (24.0 if st_dir == "BEARISH" else None)
+    st_s = 100.0 if st_dir == "BULLISH" else (0.0 if st_dir == "BEARISH" else None)
     adx_v = tech.get("adx_14")
     pdi = tech.get("plus_di_14")
     mdi = tech.get("minus_di_14")
     adx_s = None
     if is_valid_number(adx_v) and is_valid_number(pdi) and is_valid_number(mdi):
         if float(adx_v) >= 25.0:
-            adx_s = 78.0 if float(pdi) > float(mdi) else 22.0
+            adx_s = 100.0 if float(pdi) > float(mdi) else 0.0
         else:
             adx_s = 50.0
     vwap_s = linear_scale(tech.get("vwap_zscore"), -2.0, 2.0)
@@ -364,17 +388,50 @@ def _check_disqualifiers(
     return reasons
 
 
-def _fno_sell_badge(item: dict[str, Any]) -> tuple[str, str]:
-    """Return `(fno_note, short_note)` for Swing SELL candidates."""
+def _fno_sell_badge(
+    item: dict[str, Any],
+    *,
+    lot_size: int | None = None,
+    entry_price: float = 0.0,
+    margin_pct: float = 22.0,
+) -> tuple[str, str, bool]:
+    """Return `(fno_note, short_note, can_short_overnight)` for Swing SELL candidates."""
     is_fno = item.get("is_fno_eligible")
     in_ban = bool(item.get("in_fno_ban"))
     if in_ban:
-        return "F&O BAN — Exit Only", "NSE F&O ban active — no fresh short positions allowed; exit/avoid if held."
+        return (
+            "F&O BAN — Exit Long Only",
+            "NSE F&O ban active — no fresh short positions allowed; exit/avoid if held.",
+            False,
+        )
     if is_fno is True:
-        return "F&O Eligible", "Eligible for multi-day short via NSE F&O futures/options; cash segment cannot carry short overnight."
+        if lot_size and lot_size > 0 and entry_price > 0:
+            notional_l = (entry_price * lot_size) / 100_000.0
+            margin_l = notional_l * (margin_pct / 100.0)
+            return (
+                f"F&O Short (Lot {lot_size:,} · ~₹{margin_l:.1f}L margin)",
+                (
+                    f"NSE overnight short requires F&O lot ({lot_size:,} shares, notional ₹{notional_l:.2f}L, "
+                    f"est. {margin_pct:.0f}% SPAN+exposure margin ~₹{margin_l:.2f}L); cash CNC cannot carry overnight shorts."
+                ),
+                True,
+            )
+        return (
+            "F&O Eligible (Verify Lot)",
+            "Eligible for multi-day short via NSE F&O futures/options; cash segment cannot carry short overnight.",
+            True,
+        )
     if is_fno is False:
-        return "Cash Only — Exit/Avoid", "Not F&O eligible — cannot short overnight on NSE; treat as Exit/Avoid if held."
-    return "F&O Status Unverified", "Verify NSE F&O eligibility before initiating multi-day short; otherwise Exit/Avoid."
+        return (
+            "Cash Only — Exit Long Only",
+            "Not F&O eligible — cannot short overnight on NSE; treat strictly as Exit/Avoid if held.",
+            False,
+        )
+    return (
+        "F&O Unverified — Exit Long Only",
+        "Verify NSE F&O eligibility & lot size before initiating multi-day short; otherwise Exit/Avoid.",
+        False,
+    )
 
 
 class RankingEngine:
@@ -383,6 +440,31 @@ class RankingEngine:
     def __init__(self, cfg: ScoringConfig, db: DatabaseManager) -> None:
         self.cfg = cfg
         self.db = db
+
+    def _fetch_active_open_swings(self, run_date: str) -> dict[str, dict[str, Any]]:
+        """Query currently OPEN Swing trades from `signal_outcomes` for deduplication & position caps."""
+        try:
+            df = self.db.query_df(
+                """
+                SELECT signal_date, ticker, signal, actual_entry_price, stop_loss_ref, target_ref
+                FROM signal_outcomes
+                WHERE horizon = 'SWING'
+                  AND barrier_outcome = 'OPEN'
+                  AND signal_date < :run_date
+                ORDER BY signal_date DESC
+                """,
+                {"run_date": run_date},
+            )
+        except Exception:
+            return {}
+        if df.empty:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for r in df.to_dict(orient="records"):
+            tkr = str(r["ticker"])
+            if tkr not in out:
+                out[tkr] = r
+        return out
 
     def run(
         self,
@@ -393,6 +475,9 @@ class RankingEngine:
         chart_rows: list[dict[str, Any]],
         regime: MarketRegime,
         session_timing: str = "POST_CLOSE",
+        fno_lot_sizes: dict[str, int] | None = None,
+        event_calendar: dict[str, Any] | None = None,
+        active_open_signals: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         audit_map: dict[str, dict[str, Any]] = {}
         if audit_df is not None and not audit_df.empty:
@@ -431,6 +516,10 @@ class RankingEngine:
             )
             val_status = classify_valuation_status(v_s)
             event_flag = compute_event_risk_flag(item, run_date, self.cfg.event_risk_window_days)
+            cal_events = (event_calendar or {}).get("ticker_events", {}).get(ticker, [])
+            if cal_events:
+                cal_str = " | ".join(cal_events)
+                event_flag = f"{event_flag} | {cal_str}" if event_flag else cal_str
             dq_reasons = _check_disqualifiers(item, pledge_status, self.cfg)
             is_dq = len(dq_reasons) > 0
 
@@ -503,6 +592,7 @@ class RankingEngine:
                     "row": row,
                     "raw_ch_adj": raw_ch_adj,
                     "applied_chart": applied,
+                    "chart_verdict": str(ch.get("verdict") or "") if ch else "",
                     "audit": aud,
                 }
 
@@ -538,9 +628,21 @@ class RankingEngine:
                 r["sector_rank"] = s_i
                 r["sector_peer_count"] = n_peers
 
-        # Build the 3 dedicated horizon lists (NO forced Sell backfill!)
+        open_swings = (
+            active_open_signals
+            if active_open_signals is not None
+            else self._fetch_active_open_swings(run_date)
+        )
+        # Build horizon lists (Streamlined v4.0: Swing + Long-Term primary; Intraday kept for backward compatibility)
         intra_rows = self._build_intraday_list(run_date, eligible_meta, regime, session_timing=session_timing)
-        swing_rows = self._build_swing_list(run_date, eligible_meta, regime, session_timing=session_timing)
+        swing_rows = self._build_swing_list(
+            run_date,
+            eligible_meta,
+            regime,
+            session_timing=session_timing,
+            fno_lot_sizes=fno_lot_sizes or {},
+            active_open_signals=open_swings,
+        )
         lt_rows = self._build_long_term_list(run_date, eligible_meta, session_timing=session_timing)
         all_horizon_rows = intra_rows + swing_rows + lt_rows
 
@@ -601,19 +703,25 @@ class RankingEngine:
                 continue
 
             tech = item["technicals"]
-            raw_it = _score_intraday_technical(tech)
-            it_shrunk = shrink_to_neutral(raw_it, r["shrink_factor"])
+            # Raw intraday technical used directly: F/V components are already
+            # confidence-shrunk in `row`, shrinking this too compressed the ceiling to ~72.
+            it_score = _score_intraday_technical(tech)
             ch_adj = round(bundle["raw_ch_adj"] * 1.0, 2) if bundle["applied_chart"] else 0.0
             score = round(
-                float(np.clip(w.fundamental * r["fundamental_score"] + w.valuation * r["valuation_score"] + w.technical * it_shrunk + ch_adj, 0.0, 100.0)),
+                float(np.clip(w.fundamental * r["fundamental_score"] + w.valuation * r["valuation_score"] + w.technical * it_score + ch_adj, 0.0, 100.0)),
                 2,
             )
-            candidates.append({"ticker": ticker, "score": score, "it_score": it_shrunk, "item": item, "row": r, "tech": tech})
+            candidates.append({"ticker": ticker, "score": score, "raw_score": score, "it_score": it_score, "item": item, "row": r, "tech": tech})
+
+        # Calibrate onto 0-100 across the universe (best = 100); keep raw score as the absolute floor.
+        for c, cal in zip(candidates, _calibrate_scores([c["score"] for c in candidates])):
+            c["score"] = cal
 
         candidates.sort(key=lambda c: (-c["score"], -c["row"]["data_confidence"], c["ticker"]))
         buy_count = 0
         sell_candidates: list[dict[str, Any]] = []
         assigned: dict[str, dict[str, Any]] = {}
+        rr_fail: set[str] = set()
 
         for rank_i, c in enumerate(candidates, start=1):
             tkr = c["ticker"]
@@ -628,10 +736,26 @@ class RankingEngine:
             vr = tech.get("volume_ratio")
 
             rsi_ok_buy = is_valid_number(rsi) and (self.cfg.buy_rsi_min <= float(rsi) <= self.cfg.buy_rsi_max)
-            bull_bar = is_valid_number(ema20) and cmp_v > float(ema20) and (is_valid_number(mh) and float(mh) > 0)
+            # Confluence, not all-or-nothing: >=2 of 6 bullish evidences (only those available
+            # count — EMA/MACD/RSI may be missing on short history; PDH/gap are always computable).
+            pdh = tech.get("prev_day_high")
+            gap = tech.get("gap_pct")
+            confirmations = sum([
+                is_valid_number(ema20) and cmp_v > float(ema20),
+                is_valid_number(mh) and float(mh) > 0,
+                rsi_ok_buy,
+                is_valid_number(pdh) and cmp_v >= float(pdh) * 0.99,
+                is_valid_number(gap) and 0.15 <= float(gap) <= 2.8,
+                is_valid_number(vr) and float(vr) >= 1.05,
+            ])
+            bear_veto = (
+                is_valid_number(ema20) and cmp_v < float(ema20)
+                and is_valid_number(mh) and float(mh) < 0
+            )
+            momentum_ok = confirmations >= 2 and not bear_veto
 
             data_ok_buy = (r["data_confidence"] >= 70.0 and r["field_completeness_pct"] >= 70.0)
-            if data_ok_buy and buy_count < self.cfg.top_n_buy_sell and c["score"] >= buy_bar and rsi_ok_buy and bull_bar and cmp_v > 0:
+            if data_ok_buy and buy_count < self.cfg.top_n_buy_sell and c["score"] >= buy_bar and c["raw_score"] >= 52.0 and momentum_ok and cmp_v > 0:
                 lv = _build_trade_levels(
                     cmp_val=cmp_v,
                     atr=atr_v,
@@ -661,12 +785,14 @@ class RankingEngine:
                         **lv,
                         "short_note": None,
                         "rationale": (
-                            f"Intraday score {c['score']:.1f}; above EMA20, RSI {float(rsi):.1f}, "
-                            f"vol {float(vr or 0):.2f}x, prior-session gap {float(tech.get('gap_pct') or 0):+.2f}%, "
+                            f"Intraday score {c['score']:.1f} (raw {c['raw_score']:.1f}); {confirmations}/6 bullish confirmations"
+                            + (f", RSI {float(rsi):.1f}" if is_valid_number(rsi) else ", RSI n/a (short history)")
+                            + f", vol {float(vr or 0):.2f}x, prior-session gap {float(tech.get('gap_pct') or 0):+.2f}%, "
                             f"net R:R {lv['net_risk_reward']:.2f}x after {lv['est_cost_pct']:.2f}% Almgren-Chriss cost."
                         ),
                     }
                     continue
+                rr_fail.add(tkr)
 
             # Genuine bearish check with anti-oversold guard (NO quota backfill!)
             rsi_ok_sell = is_valid_number(rsi) and (self.cfg.sell_rsi_min <= float(rsi) <= self.cfg.sell_rsi_max)
@@ -728,6 +854,30 @@ class RankingEngine:
                 rows.append(row)
             else:
                 r = c["row"]
+                tech = c["tech"]
+                cmp_w = float(tech.get("cmp") or 0.0)
+                rsi_w = tech.get("rsi_14")
+                fails: list[str] = []
+                if c["score"] < buy_bar:
+                    fails.append(f"score {c['score']:.1f} < bar {buy_bar:.1f}")
+                if c["raw_score"] < 52.0:
+                    fails.append(f"raw score {c['raw_score']:.1f} < 52")
+                if not (r["data_confidence"] >= 70.0 and r["field_completeness_pct"] >= 70.0):
+                    fails.append("data confidence/completeness < 70")
+                pdh_w = tech.get("prev_day_high")
+                gap_w = tech.get("gap_pct")
+                conf_w = sum([
+                    is_valid_number(tech.get("ema_20")) and cmp_w > float(tech["ema_20"]),
+                    is_valid_number(tech.get("macd_hist")) and float(tech["macd_hist"]) > 0,
+                    is_valid_number(rsi_w) and (self.cfg.buy_rsi_min <= float(rsi_w) <= self.cfg.buy_rsi_max),
+                    is_valid_number(pdh_w) and cmp_w >= float(pdh_w) * 0.99,
+                    is_valid_number(gap_w) and 0.15 <= float(gap_w) <= 2.8,
+                    is_valid_number(tech.get("volume_ratio")) and float(tech["volume_ratio"]) >= 1.05,
+                ])
+                if conf_w < 2:
+                    fails.append(f"only {conf_w}/6 bullish confirmations")
+                if tkr in rr_fail:
+                    fails.append(f"net R:R < {self.cfg.min_buy_sell_rr_net:.2f}x after costs")
                 rows.append(
                     {
                         "run_date": run_date,
@@ -742,7 +892,7 @@ class RankingEngine:
                         "event_risk_flag": r["event_risk_flag"],
                         **_null_trade_levels(),
                         "short_note": None,
-                        "rationale": "Does not meet intraday momentum, RSI band, or net after-cost R:R filter.",
+                        "rationale": "WATCH: " + ("; ".join(fails) if fails else "passed filters but Buy quota (top 5) filled") + ".",
                     }
                 )
         return rows
@@ -754,23 +904,46 @@ class RankingEngine:
         regime: MarketRegime,
         *,
         session_timing: str = "POST_CLOSE",
+        fno_lot_sizes: dict[str, int] | None = None,
+        active_open_signals: dict[str, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         w = self.cfg.swing
         buy_bar = 60.0 + regime.buy_score_adj * 0.8
+        lot_map = fno_lot_sizes or {}
+        open_map = active_open_signals or {}
+        avail_buy_slots = min(
+            self.cfg.top_n_buy_sell,
+            max(0, self.cfg.max_open_swing_positions - len(open_map)),
+        )
         candidates: list[dict[str, Any]] = []
 
         for ticker, bundle in eligible_meta.items():
             item = bundle["item"]
             r = bundle["row"]
             ch_adj = round(bundle["raw_ch_adj"] * 0.5, 2) if bundle["applied_chart"] else 0.0
+            swing_tech = 0.65 * _score_intraday_technical(item["technicals"]) + 0.35 * r["technical_score"]
             score = round(
-                float(np.clip(w.fundamental * r["fundamental_score"] + w.valuation * r["valuation_score"] + w.technical * r["technical_score"] + ch_adj, 0.0, 100.0)),
+                float(np.clip(w.fundamental * r["fundamental_score"] + w.valuation * r["valuation_score"] + w.technical * swing_tech + ch_adj, 0.0, 100.0)),
                 2,
             )
-            candidates.append({"ticker": ticker, "score": score, "item": item, "row": r, "tech": item["technicals"]})
+            candidates.append(
+                {
+                    "ticker": ticker,
+                    "score": score,
+                    "raw_score": score,
+                    "item": item,
+                    "row": r,
+                    "tech": item["technicals"],
+                    "chart_verdict": bundle.get("chart_verdict", ""),
+                }
+            )
+
+        for c, cal in zip(candidates, _calibrate_scores([c["score"] for c in candidates])):
+            c["score"] = cal
 
         candidates.sort(key=lambda c: (-c["score"], -c["row"]["data_confidence"], c["ticker"]))
         assigned: dict[str, dict[str, Any]] = {}
+        block_reasons: dict[str, list[str]] = {}
         buy_count = 0
         sell_candidates: list[dict[str, Any]] = []
 
@@ -780,20 +953,74 @@ class RankingEngine:
             r = c["row"]
             tech = c["tech"]
             cmp_v = float(tech.get("cmp") or 0.0)
+            prev_c = tech.get("prev_day_close")
+            ret_1d_pct = ((cmp_v - float(prev_c)) / float(prev_c) * 100.0) if (is_valid_number(prev_c) and float(prev_c) > 0 and cmp_v > 0) else None
             atr_v = float(tech.get("atr_14") or (cmp_v * 0.018))
             rsi = tech.get("rsi_14")
             mh = tech.get("macd_hist")
+            ema20 = tech.get("ema_20")
+            adx_v = tech.get("adx_14")
+            pdi = tech.get("plus_di_14")
+            mdi = tech.get("minus_di_14")
+            st_dir = str(tech.get("supertrend_dir") or "").upper()
+            vwap_z = tech.get("vwap_zscore")
             trend = str(tech.get("trend_signal") or "")
             surv = str(item.get("surveillance_flag") or "NONE").upper()
-            surv_warn = f" [SURVEILLANCE: {surv} — 100% cash margin]" if surv in BLOCKED_SURVEILLANCE_FLAGS else ""
+            reasons_tkr: list[str] = []
+
+            # Hard Gate 1: Active Open Signal Deduplication (prevents repeating identical signals daily)
+            if tkr in open_map:
+                op = open_map[tkr]
+                reasons_tkr.append(
+                    f"Active open Swing {op.get('signal')} from {op.get('signal_date')} "
+                    f"@ ₹{float(op.get('actual_entry_price') or 0):,.2f} — deduplicated"
+                )
+                block_reasons[tkr] = reasons_tkr
+                continue
+
+            # Hard Gate 2: Event-Risk & Index Rebalancing Blocker
+            if r.get("event_risk_flag"):
+                reasons_tkr.append(f"Event/rebalancing guard active ({r['event_risk_flag']})")
+                block_reasons[tkr] = reasons_tkr
+                continue
+
+            # Hard Gate 3: Overextension / News-Spike Chase Blocker (Fixes BSE +9.2% RSI 81 chase)
+            overextended = False
+            if c.get("chart_verdict") == "CAUTION_OVEREXTENDED":
+                overextended = True
+                reasons_tkr.append("15m chart CAUTION_OVEREXTENDED — wait for pullback near VWAP")
+            if ret_1d_pct is not None and ret_1d_pct > self.cfg.max_swing_1d_jump_pct:
+                overextended = True
+                reasons_tkr.append(f"1D spike +{ret_1d_pct:.1f}% > {self.cfg.max_swing_1d_jump_pct:.1f}% chase cap")
+            if is_valid_number(vwap_z) and float(vwap_z) > self.cfg.max_swing_vwap_z:
+                overextended = True
+                reasons_tkr.append(f"VWAP Z-score {float(vwap_z):.2f} > {self.cfg.max_swing_vwap_z:.1f} stretch cap")
+
+            # Hard Gate 4: Directional Indicator Alignment (Fixes BAJFINANCE -DI > +DI conflict)
+            dir_conflict_buy = False
+            if is_valid_number(adx_v) and is_valid_number(pdi) and is_valid_number(mdi):
+                if float(adx_v) >= 20.0 and float(mdi) > float(pdi):
+                    dir_conflict_buy = True
+                    reasons_tkr.append(f"Bearish DI spread (-DI {float(mdi):.1f} > +DI {float(pdi):.1f})")
+            if st_dir == "BEARISH":
+                dir_conflict_buy = True
+                reasons_tkr.append("Supertrend BEARISH")
+            if is_valid_number(mh) and float(mh) < 0:
+                dir_conflict_buy = True
+                reasons_tkr.append("MACD histogram negative")
+            if is_valid_number(ema20) and cmp_v < float(ema20):
+                dir_conflict_buy = True
+                reasons_tkr.append("Price below EMA20")
 
             rsi_ok_buy = is_valid_number(rsi) and (self.cfg.buy_rsi_min <= float(rsi) <= self.cfg.buy_rsi_max)
             if (
-                buy_count < self.cfg.top_n_buy_sell
+                buy_count < avail_buy_slots
                 and c["score"] >= buy_bar
                 and r["technical_score"] >= 56.0
                 and trend in ("Strong Uptrend", "Uptrend")
                 and rsi_ok_buy
+                and not overextended
+                and not dir_conflict_buy
                 and r["data_confidence"] >= 70.0
                 and r["field_completeness_pct"] >= 70.0
                 and surv not in BLOCKED_SURVEILLANCE_FLAGS
@@ -814,6 +1041,15 @@ class RankingEngine:
                 )
                 if lv["net_risk_reward"] >= self.cfg.min_buy_sell_rr_net:
                     buy_count += 1
+                    entry_p, sl_p, tgt_p = lv["entry_ref"], lv["stop_loss_ref"], lv["target_ref"]
+                    max_gap_p = round(
+                        min(
+                            entry_p * (1.0 + self.cfg.max_entry_gap_pct / 100.0),
+                            entry_p + self.cfg.max_target_gap_consumed * (tgt_p - entry_p),
+                        ),
+                        2,
+                    )
+                    be_trigger = round(entry_p + (entry_p - sl_p), 2)
                     assigned[tkr] = {
                         "run_date": run_date,
                         "horizon": "SWING",
@@ -828,17 +1064,35 @@ class RankingEngine:
                         **lv,
                         "short_note": None,
                         "rationale": (
-                            f"Swing score {c['score']:.1f}; {trend}, RSI {float(rsi):.1f}, "
+                            f"Swing {c['score']:.1f}; {trend}, RSI {float(rsi):.1f}, "
                             f"RS vs Nifty {tech.get('relative_strength_vs_nifty') or 'N/A'}, "
-                            f"net R:R {lv['net_risk_reward']:.2f}x after {lv['est_cost_pct']:.2f}% Almgren-Chriss cost.{surv_warn}"
+                            f"net R:R {lv['net_risk_reward']:.2f}x (cost {lv['est_cost_pct']:.2f}%). "
+                            f"Exec: cancel if open > ₹{max_gap_p:,.2f}; trail SL to cost at ₹{be_trigger:,.2f} (+1R); {self.cfg.max_swing_hold_days}d time-stop."
                         ),
                     }
                     continue
+                else:
+                    reasons_tkr.append(f"Net R:R {lv['net_risk_reward']:.2f}x < {self.cfg.min_buy_sell_rr_net:.2f}x")
 
-            # Genuine bearish swing setup (NO quota backfill!)
+            if reasons_tkr:
+                block_reasons[tkr] = reasons_tkr
+
+            # Genuine bearish swing setup (STRICT Downtrend + DI/Supertrend alignment; NO quota backfill!)
             rsi_ok_sell = is_valid_number(rsi) and (self.cfg.sell_rsi_min <= float(rsi) <= self.cfg.sell_rsi_max)
-            bear_trend = trend == "Downtrend" or (is_valid_number(tech.get("sma_50")) and cmp_v < float(tech["sma_50"]))
-            if r["technical_score"] <= 46.0 and bear_trend and rsi_ok_sell and is_valid_number(mh) and float(mh) < 0 and cmp_v > 0:
+            bear_trend = trend == "Downtrend"
+            dir_conflict_sell = (
+                st_dir == "BULLISH"
+                or (is_valid_number(adx_v) and is_valid_number(pdi) and is_valid_number(mdi) and float(adx_v) >= 20.0 and float(pdi) > float(mdi))
+            )
+            if (
+                r["technical_score"] <= 46.0
+                and bear_trend
+                and not dir_conflict_sell
+                and rsi_ok_sell
+                and is_valid_number(mh)
+                and float(mh) < 0
+                and cmp_v > 0
+            ):
                 sell_candidates.append(c)
 
         sell_candidates.sort(key=lambda c: (c["row"]["technical_score"], c["score"], c["ticker"]))
@@ -867,7 +1121,27 @@ class RankingEngine:
             )
             if lv["net_risk_reward"] >= self.cfg.min_buy_sell_rr_net:
                 sell_count += 1
-                fno_badge, short_note = _fno_sell_badge(item)
+                lot_sz = lot_map.get(tkr)
+                fno_badge, short_note, can_short = _fno_sell_badge(
+                    item,
+                    lot_size=lot_sz,
+                    entry_price=lv["entry_ref"],
+                    margin_pct=self.cfg.fno_margin_pct,
+                )
+                # Never display fake overnight cash-short share quantities for non-F&O/banned stocks
+                if not can_short:
+                    lv["qty_per_1l"] = 0
+                elif lot_sz and lot_sz > 0:
+                    lv["qty_per_1l"] = int(lot_sz)
+                entry_p, sl_p, tgt_p = lv["entry_ref"], lv["stop_loss_ref"], lv["target_ref"]
+                min_gap_p = round(
+                    max(
+                        entry_p * (1.0 - self.cfg.max_entry_gap_pct / 100.0),
+                        entry_p - self.cfg.max_target_gap_consumed * (entry_p - tgt_p),
+                    ),
+                    2,
+                )
+                be_trigger = round(entry_p - (sl_p - entry_p), 2)
                 assigned[tkr] = {
                     "run_date": run_date,
                     "horizon": "SWING",
@@ -882,9 +1156,9 @@ class RankingEngine:
                     **lv,
                     "short_note": short_note,
                     "rationale": (
-                        f"Tech score {r['technical_score']:.1f}; {tech.get('trend_signal')}, "
-                        f"MACD hist < 0, RSI {float(tech.get('rsi_14') or 0):.1f} (non-oversold), "
-                        f"net R:R {lv['net_risk_reward']:.2f}x."
+                        f"Tech {r['technical_score']:.1f}; {tech.get('trend_signal')}, "
+                        f"MACD < 0, RSI {float(tech.get('rsi_14') or 0):.1f}, net R:R {lv['net_risk_reward']:.2f}x. "
+                        f"Exec: cancel if open < ₹{min_gap_p:,.2f}; trail SL to cost at ₹{be_trigger:,.2f} (+1R); {self.cfg.max_swing_hold_days}d time-stop."
                     ),
                 }
 
@@ -900,6 +1174,12 @@ class RankingEngine:
                 r = c["row"]
                 surv = str(item.get("surveillance_flag") or "NONE").upper()
                 surv_msg = f" Surveillance {surv} flagged." if surv in BLOCKED_SURVEILLANCE_FLAGS else ""
+                custom_why = "; ".join(block_reasons.get(tkr, []))
+                rationale = (
+                    f"BLOCKED/WAIT: {custom_why}.{surv_msg}"
+                    if custom_why
+                    else f"Awaiting cleaner trend/RSI alignment or net after-cost R:R >= {self.cfg.min_buy_sell_rr_net:.2f}x.{surv_msg}"
+                )
                 rows.append(
                     {
                         "run_date": run_date,
@@ -914,7 +1194,7 @@ class RankingEngine:
                         "event_risk_flag": r["event_risk_flag"],
                         **_null_trade_levels(),
                         "short_note": None,
-                        "rationale": f"Awaiting cleaner trend/RSI alignment or net after-cost R:R >= {self.cfg.min_buy_sell_rr_net:.2f}x.{surv_msg}",
+                        "rationale": rationale,
                     }
                 )
         return rows

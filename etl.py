@@ -25,13 +25,9 @@ from db import DatabaseManager
 from demo_data import generate_demo_bundle
 from scrapers import (
     BSEAnnouncementsClient,
-    MoneycontrolAdapter,
     NSEBhavcopyClient,
     PoliteHttpClient,
     ScreenerScraper,
-    TickertapeAdapter,
-    TradingViewAdapter,
-    TrendlyneAdapter,
     YFinanceClient,
 )
 from scrapers.normalize import (
@@ -134,6 +130,32 @@ def _load_pledge_csv(path: Path | None) -> dict[str, float]:
         return {}
 
 
+def _load_event_calendar(path: Path | None, ref_dates: set[str]) -> dict[str, Any]:
+    """Load index rebalancing & macro event calendar for dates matching this run."""
+    out: dict[str, Any] = {"macro_events": [], "ticker_events": {}}
+    if path is None or not path.exists():
+        return out
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("Could not load event calendar %s: %s", path, exc)
+        return out
+    for ev in raw.get("macro_events") or []:
+        if str(ev.get("date") or "")[:10] in ref_dates:
+            out["macro_events"].append(str(ev.get("event") or "Macro Event"))
+    for ev in raw.get("rebalancing_events") or []:
+        ev_date = str(ev.get("date") or "")[:10]
+        if ev_date in ref_dates:
+            label = str(ev.get("event") or "Index Rebalancing")
+            tickers = [normalize_ticker(t) for t in (ev.get("affected_tickers") or []) if str(t).strip()]
+            if tickers:
+                for tkr in tickers:
+                    out["ticker_events"].setdefault(tkr, []).append(f"{label} ({ev_date})")
+            else:
+                out["macro_events"].append(f"{label} ({ev_date})")
+    return out
+
+
 class EquityETLPipeline:
     """Coordinates live scraping (or `--demo` seeding) with non-circular provenance & checkpoints."""
 
@@ -145,10 +167,6 @@ class EquityETLPipeline:
         self.nse = NSEBhavcopyClient(self.http)
         self.yf = YFinanceClient(cfg.scraping)
         self.bse = BSEAnnouncementsClient(self.http)
-        self.tickertape = TickertapeAdapter(self.http)
-        self.trendlyne = TrendlyneAdapter(self.http)
-        self.moneycontrol = MoneycontrolAdapter(self.http)
-        self.tradingview = TradingViewAdapter(self.http)
         self._pending_seam_replace: dict[str, tuple[float, str]] = {}
 
     def run(
@@ -207,6 +225,8 @@ class EquityETLPipeline:
             "observed_bhavcopy_date": None,
             "adj_seam_refreshed": [],
             "layout_warnings": [],
+            "fno_lot_sizes": {},
+            "event_calendar": _load_event_calendar(self.cfg.event_calendar_file, {run_date, expected_ohlcv_date}),
             "data_coverage": {
                 "fno_list_source": "stored_snapshot",
                 "fno_ban_loaded": False,
@@ -253,6 +273,8 @@ class EquityETLPipeline:
             "observed_bhavcopy_date": bundle["latest_session_date"],
             "adj_seam_refreshed": [],
             "layout_warnings": [],
+            "fno_lot_sizes": {t: 250 for t in tickers},
+            "event_calendar": _load_event_calendar(self.cfg.event_calendar_file, {run_date, str(bundle["latest_session_date"])}),
             "data_coverage": {
                 "fno_list_source": "demo_fixture",
                 "fno_ban_loaded": True,
@@ -303,7 +325,8 @@ class EquityETLPipeline:
             else {}
         )
         pledge_map = _load_pledge_csv(self.cfg.pledge_csv)
-        live_fno_set = self.nse.fetch_fno_eligible_symbols()
+        live_fno_lots = self.nse.fetch_fno_lot_sizes()
+        live_fno_set = set(live_fno_lots.keys()) if live_fno_lots is not None else None
         live_ban_set = self.nse.fetch_fno_ban_list(as_of=date.fromisoformat(run_date))
         surveillance_loaded = bool(reg_ind_map) or any(
             str(v.get("surveillance_flag") or "").strip().upper() not in ("", "NAN")
@@ -375,10 +398,6 @@ class EquityETLPipeline:
                 bhav_lookup[(str(row["ticker"]), str(row["date"]))] = row
 
         tv_map: dict[str, dict[str, float | None]] = {}
-        if enable_optional_adapters:
-            tv_map = self.tradingview.fetch_benchmark_ratings(requested_tickers)
-            if tv_map:
-                sources_used.append("TradingView Scanner (Cross-Check)")
 
         succeeded: list[str] = [t for t in requested_tickers if t in completed_prior]
         failed: list[str] = []
@@ -444,6 +463,8 @@ class EquityETLPipeline:
             "observed_bhavcopy_date": obs_bhav,
             "adj_seam_refreshed": adj_seam_refreshed,
             "layout_warnings": list(self.screener.layout_warnings),
+            "fno_lot_sizes": live_fno_lots or {},
+            "event_calendar": _load_event_calendar(self.cfg.event_calendar_file, {run_date, str(obs_bench or run_date)}),
             "data_coverage": {
                 "fno_list_source": "nse_live" if live_fno_set is not None else ("static_csv" if uni_df["is_fno_eligible"].notna().any() else "none"),
                 "fno_ban_loaded": live_ban_set is not None,
@@ -578,11 +599,7 @@ class EquityETLPipeline:
                 fund_row["secondary_cmp"] = yf_info["secondary_cmp"]
                 fund_row["secondary_source"] = "yfinance"
 
-        if enable_optional_adapters and meta.get("trendlyne_id"):
-            tl_data = self.trendlyne.fetch_governance_snapshot(ticker, str(meta["trendlyne_id"]))
-            if tl_data.get("promoter_pledge_pct") is not None:
-                fund_row["promoter_pledge_pct"] = tl_data["promoter_pledge_pct"]
-                sources_used.append("Trendlyne")
+        # Promoter pledge loaded from official exchange CSV (--pledge-csv) when provided.
 
         if "_pledge_override" in flag_override:
             fund_row["promoter_pledge_pct"] = flag_override["_pledge_override"]
@@ -671,12 +688,7 @@ class EquityETLPipeline:
                         "sentiment_score": score,
                     }
                 )
-        if enable_optional_adapters and len(news_records) < 2:
-            mc_items = self.moneycontrol.fetch_news_headlines(ticker, limit=2)
-            if mc_items:
-                sources_used.append("Moneycontrol")
-                for it in mc_items:
-                    news_records.append({"ticker": ticker, "date": run_date, **it})
+        # News sourced directly from BSE India Corporate Filings + Yahoo Finance.
         if news_records:
             self.db.upsert_many("news_catalysts", news_records)
         return True

@@ -27,12 +27,12 @@ from analyzer import (
 )
 from audit_gate import FinalAuditGate
 from chart_analyst import LiveChartAnalyst, _scrub_secret
-from config import PipelineConfig
+from config import PipelineConfig, ScoringConfig
 from db import DatabaseManager
 from demo_data import generate_demo_bundle
 from main import main as cli_main
 from nse_calendar import check_calendar_coverage, resolve_market_session
-from ranker import RankingEngine, compute_net_risk_reward, compute_shrink_factor, shrink_to_neutral
+from ranker import RankingEngine, _calibrate_scores, _score_intraday_technical, compute_net_risk_reward, compute_shrink_factor, shrink_to_neutral
 from report_generator import ReportGenerator
 from scrapers.normalize import classify_financial_type, sanitize_http_url
 from scrapers.yfinance_client import YFinanceClient
@@ -184,6 +184,50 @@ class TestPipelineV2Fixes(unittest.TestCase):
         self.assertLess(sh_lo, 0.5)
         self.assertLess(shrink_to_neutral(92.0, sh_lo), 72.0)
         self.assertGreater(shrink_to_neutral(10.0, sh_lo), 28.0)
+
+    # 4b. Perfect intraday setup scores 100; calibration stretches best->100, no-op on tiny spread
+    def test_intraday_perfect_score_and_calibration(self) -> None:
+        perfect = {
+            "cmp": 510.0, "prev_day_high": 495.0, "prev_day_low": 486.0, "ema_20": 485.0,
+            "rsi_14": 62.0, "macd_hist": 5.0, "gap_pct": 0.8, "intraday_range_14d_pct": 3.6,
+            "volume_ratio": 2.2, "supertrend_dir": "BULLISH", "adx_14": 30.0,
+            "plus_di_14": 30.0, "minus_di_14": 15.0, "vwap_zscore": 2.0,
+            "ofi_proxy": 0.55, "corwin_schultz_bps": 8.0, "ou_half_life_days": 5.0,
+            "ou_zscore": -2.0, "ttm_squeeze_status": "SQUEEZE_FIRED",
+        }
+        self.assertEqual(_score_intraday_technical(perfect), 100.0)
+        # Missing indicators score neutral, not bearish
+        sparse = {"cmp": 510.0, "prev_day_high": 495.0, "prev_day_low": 486.0}
+        self.assertGreater(_score_intraday_technical(sparse), 50.0)
+        self.assertEqual(_calibrate_scores([50.0, 60.0, 70.0]), [0.0, 50.0, 100.0])
+        self.assertEqual(_calibrate_scores([60.0, 61.0]), [60.0, 61.0])
+        self.assertEqual(_calibrate_scores([60.0, 61.0, 62.0]), [60.0, 61.0, 62.0])
+
+    # 4c. Swing ranking follows intraday-tech blend (walk-forward winner), not just absolute tech
+    def test_swing_score_uses_intraday_tech_blend(self) -> None:
+        from analyzer import MarketRegime
+
+        def _bundle(cmp_v, pdh, pdl, ema, rsi, mh, gap, vr):
+            tech = {
+                "cmp": cmp_v, "prev_day_high": pdh, "prev_day_low": pdl, "ema_20": ema,
+                "sma_50": ema - 15.0, "rsi_14": rsi, "macd_hist": mh, "gap_pct": gap,
+                "intraday_range_14d_pct": 3.0, "volume_ratio": vr, "atr_14": 10.0,
+                "support_level": cmp_v - 20.0, "resistance_level": cmp_v + 20.0,
+                "trend_signal": "Uptrend", "avg_volume_20d": 1_000_000.0, "avg_turnover_cr": 50.0,
+            }
+            row = {"fundamental_score": 60.0, "valuation_score": 60.0, "technical_score": 60.0,
+                   "data_confidence": 90.0, "field_completeness_pct": 90.0, "event_risk_flag": None}
+            item = {"technicals": tech, "surveillance_flag": "NONE", "is_fno_eligible": True}
+            return {"item": item, "row": row, "raw_ch_adj": 0.0, "applied_chart": False, "audit": {}}
+
+        meta = {
+            "HI_F": _bundle(500.0, 495.0, 486.0, 485.0, 62.0, 2.0, 0.8, 2.2),
+            "LO_F": _bundle(470.0, 495.0, 486.0, 485.0, 40.0, -2.0, -1.0, 0.8),
+        }
+        eng = RankingEngine(ScoringConfig(), db=None)
+        regime = MarketRegime("RISK_ON_BULL", None, None, None, 15.0, 0.0, 1.0, "test")
+        rows = {r["ticker"]: r for r in eng._build_swing_list("2026-12-07", meta, regime)}
+        self.assertGreater(rows["HI_F"]["score"], rows["LO_F"]["score"])
 
     # 5. Circular same-vendor cross-check rejected (yfinance vs yfinance)
     def test_circular_same_vendor_price_check_flagged(self) -> None:
@@ -1194,7 +1238,7 @@ class TestPipelineV2Fixes(unittest.TestCase):
         try:
             mr = db.fetch_table("model_runs")
             self.assertGreaterEqual(len(mr), 1)
-            self.assertEqual(str(mr["model_version"].iloc[-1]), "marc5-v3.0")
+            self.assertEqual(str(mr["model_version"].iloc[-1]), "marc5-v4.0")
         finally:
             db.close()
 
@@ -1347,6 +1391,313 @@ class TestInstitutionalQuantV3(unittest.TestCase):
             # Third call must short-circuit with ZERO network call!
             self.assertIsNone(client.get_bytes("https://api.example.test/c", delay_range=(0.0, 0.0), check_robots=False))
             self.assertEqual(client.session.get.call_count, 2)
+
+
+
+
+class TestReliabilityGatesV4(unittest.TestCase):
+    """Verify Marc 5 v4.0 Swing reliability gates, NSE F&O lot compliance & IPO Analyzer."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self._td.name)
+        self.db_url = f"sqlite:///{self.tmpdir / 'v4_test.db'}"
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    @staticmethod
+    def _make_clean_buy_analytics(ticker: str, cmp: float = 500.0, prev_close: float = 492.0, **tech_overrides) -> dict:
+        tech = {
+            "cmp": cmp,
+            "prev_day_close": prev_close,
+            "prev_day_high": 496.0,
+            "prev_day_low": 488.0,
+            "gap_pct": 0.3,
+            "intraday_range_14d_pct": 2.2,
+            "ema_20": 485.0,
+            "sma_50": 465.0,
+            "sma_200": 430.0,
+            "rsi_14": 60.0,
+            "macd_hist": 2.5,
+            "atr_14": 12.0,
+            "adx_14": 28.0,
+            "plus_di_14": 30.0,
+            "minus_di_14": 14.0,
+            "supertrend_dir": "BULLISH",
+            "vwap_zscore": 0.8,
+            "avg_volume_20d": 600_000.0,
+            "avg_turnover_cr": 30.0,
+            "volume_ratio": 1.6,
+            "support_level": 480.0,
+            "resistance_level": 505.0,
+            "trend_signal": "Strong Uptrend",
+        }
+        tech.update(tech_overrides)
+        return {
+            "company_name": f"{ticker} Ltd",
+            "sector": "IT",
+            "industry": "Software",
+            "fin_type": "NON_FIN",
+            "is_lender_bfsi": False,
+            "is_capital_intensive": False,
+            "is_asset_light": True,
+            "is_cyclical": False,
+            "is_fno_eligible": True,
+            "in_fno_ban": False,
+            "surveillance_flag": "NONE",
+            "fundamentals": {
+                "cmp": cmp,
+                "debt_to_equity": 0.05,
+                "operating_cash_flow": 500.0,
+                "promoter_pledge_pct": 0.0,
+            },
+            "technicals": tech,
+            "fundamental_score": 82.0,
+            "technical_score": 84.0,
+            "valuation": {
+                "valuation_score": 76.0,
+                "valuation_status": "Undervalued",
+                "valuation_justification": "Strong FCF",
+                "earnings_yield_pct": 6.5,
+                "graham_number": 450.0,
+            },
+        }
+
+    def test_overextension_and_event_calendar_block_swing(self) -> None:
+        db = DatabaseManager(self.db_url)
+        try:
+            tickers = ["CLEAN", "SPIKE1D", "OVEREXT", "REBAL"]
+            db.upsert_many("companies", [{"ticker": t, "company_name": f"{t} Ltd", "sector": "IT"} for t in tickers])
+            analytics = {
+                "CLEAN": self._make_clean_buy_analytics("CLEAN", cmp=500.0, prev_close=492.0),
+                # +8.7% single-day jump (> 6.0% threshold)
+                "SPIKE1D": self._make_clean_buy_analytics("SPIKE1D", cmp=500.0, prev_close=460.0),
+                # High VWAP Z-score (> 2.2) + chart overextended
+                "OVEREXT": self._make_clean_buy_analytics("OVEREXT", cmp=500.0, prev_close=492.0, vwap_zscore=2.8),
+                # Index rebalancing event on run date
+                "REBAL": self._make_clean_buy_analytics("REBAL", cmp=500.0, prev_close=492.0),
+            }
+            aud = pd.DataFrame([
+                {"ticker": t, "confidence_score": 92.0, "field_completeness_pct": 95.0, "pledge_status": "VERIFIED_LOW"}
+                for t in tickers
+            ])
+            chart_rows = [{"ticker": "OVEREXT", "verdict": "CAUTION_OVEREXTENDED"}]
+            regime = MarketRegime("RISK_ON_BULL", 24000.0, 23500.0, 22500.0, 13.0, 0.0, 1.0, "Bull")
+            out = RankingEngine(PipelineConfig().scoring, db).run(
+                run_date="2026-12-18",
+                analytics=analytics,
+                audit_df=aud,
+                chart_rows=chart_rows,
+                regime=regime,
+                event_calendar={"ticker_events": {"REBAL": ["BSE Sensex Index Rebalancing (2026-12-18)"]}},
+            )
+            swing_buy_tickers = [r["ticker"] for r in out["swing_buy"]]
+            self.assertIn("CLEAN", swing_buy_tickers)
+            self.assertNotIn("SPIKE1D", swing_buy_tickers)
+            self.assertNotIn("OVEREXT", swing_buy_tickers)
+            self.assertNotIn("REBAL", swing_buy_tickers)
+            # Verify gap invalidation & trailing stop guardrails appear in CLEAN rationale
+            clean_row = next(r for r in out["swing_buy"] if r["ticker"] == "CLEAN")
+            self.assertIn("cancel if open >", clean_row["rationale"])
+            self.assertIn("+1R", clean_row["rationale"])
+            self.assertIn("15d", clean_row["rationale"])
+        finally:
+            db.close()
+
+    def test_directional_alignment_blocks_contradictory_swing(self) -> None:
+        db = DatabaseManager(self.db_url)
+        try:
+            tickers = ["BADDI", "BADST", "SIDEWAYSSELL", "CLEANSELL"]
+            db.upsert_many("companies", [{"ticker": t, "company_name": f"{t} Ltd", "sector": "IT"} for t in tickers])
+            analytics = {
+                # Strong Uptrend label but -DI > +DI when ADX >= 20 -> must block BUY
+                "BADDI": self._make_clean_buy_analytics("BADDI", adx_14=32.0, plus_di_14=12.0, minus_di_14=31.0),
+                # Bearish Supertrend -> must block BUY
+                "BADST": self._make_clean_buy_analytics("BADST", supertrend_dir="BEARISH"),
+                # Sideways / Transition -> must block SELL
+                "SIDEWAYSSELL": {
+                    **self._make_clean_buy_analytics(
+                        "SIDEWAYSSELL", cmp=400.0, prev_close=405.0,
+                        ema_20=415.0, sma_50=430.0, sma_200=450.0, rsi_14=42.0,
+                        macd_hist=-2.0, adx_14=24.0, plus_di_14=12.0, minus_di_14=26.0,
+                        supertrend_dir="BEARISH", trend_signal="Sideways / Transition",
+                    ),
+                    "fundamental_score": 25.0, "technical_score": 22.0,
+                    "valuation": {"valuation_score": 20.0, "valuation_status": "Overvalued", "valuation_justification": "Rich", "earnings_yield_pct": 2.0, "graham_number": 200.0},
+                },
+                # Clean Downtrend + Bearish Supertrend + -DI >= +DI -> allowed SELL
+                "CLEANSELL": {
+                    **self._make_clean_buy_analytics(
+                        "CLEANSELL", cmp=400.0, prev_close=406.0,
+                        ema_20=418.0, sma_50=435.0, sma_200=460.0, rsi_14=38.0,
+                        macd_hist=-3.0, adx_14=28.0, plus_di_14=11.0, minus_di_14=29.0,
+                        supertrend_dir="BEARISH", trend_signal="Downtrend",
+                    ),
+                    "fundamental_score": 25.0, "technical_score": 20.0,
+                    "valuation": {"valuation_score": 20.0, "valuation_status": "Overvalued", "valuation_justification": "Rich", "earnings_yield_pct": 2.0, "graham_number": 200.0},
+                },
+            }
+            aud = pd.DataFrame([
+                {"ticker": t, "confidence_score": 92.0, "field_completeness_pct": 95.0, "pledge_status": "VERIFIED_LOW"}
+                for t in tickers
+            ])
+            regime = MarketRegime("RISK_ON_BULL", 24000.0, 23500.0, 22500.0, 13.0, 0.0, 1.0, "Bull")
+            out = RankingEngine(PipelineConfig().scoring, db).run(
+                run_date="2026-12-18",
+                analytics=analytics,
+                audit_df=aud,
+                chart_rows=[],
+                regime=regime,
+                fno_lot_sizes={"CLEANSELL": 250, "SIDEWAYSSELL": 250},
+            )
+            buy_tickers = [r["ticker"] for r in out["swing_buy"]]
+            sell_tickers = [r["ticker"] for r in out["swing_sell"]]
+            self.assertNotIn("BADDI", buy_tickers)
+            self.assertNotIn("BADST", buy_tickers)
+            self.assertNotIn("SIDEWAYSSELL", sell_tickers)
+            self.assertIn("CLEANSELL", sell_tickers)
+        finally:
+            db.close()
+
+    def test_active_open_swing_deduplication(self) -> None:
+        db = DatabaseManager(self.db_url)
+        try:
+            db.upsert_many("companies", [
+                {"ticker": "OPENONE", "company_name": "Open One Ltd", "sector": "IT"},
+                {"ticker": "FRESHONE", "company_name": "Fresh One Ltd", "sector": "IT"},
+            ])
+            # Seed an already-OPEN swing signal for OPENONE
+            db.upsert_many("signal_outcomes", [{
+                "signal_date": "2026-12-15",
+                "ticker": "OPENONE",
+                "horizon": "SWING",
+                "signal": "BUY",
+                "entry_price": 490.0,
+                "stop_loss": 470.0,
+                "target_1": 525.0,
+                "barrier_outcome": "OPEN",
+                "evaluated_as_of": "2026-12-17",
+            }])
+            analytics = {
+                "OPENONE": self._make_clean_buy_analytics("OPENONE"),
+                "FRESHONE": self._make_clean_buy_analytics("FRESHONE"),
+            }
+            aud = pd.DataFrame([
+                {"ticker": "OPENONE", "confidence_score": 92.0, "field_completeness_pct": 95.0, "pledge_status": "VERIFIED_LOW"},
+                {"ticker": "FRESHONE", "confidence_score": 92.0, "field_completeness_pct": 95.0, "pledge_status": "VERIFIED_LOW"},
+            ])
+            regime = MarketRegime("RISK_ON_BULL", 24000.0, 23500.0, 22500.0, 13.0, 0.0, 1.0, "Bull")
+            out = RankingEngine(PipelineConfig().scoring, db).run(
+                run_date="2026-12-18", analytics=analytics, audit_df=aud, chart_rows=[], regime=regime
+            )
+            buy_tickers = [r["ticker"] for r in out["swing_buy"]]
+            self.assertNotIn("OPENONE", buy_tickers)
+            self.assertIn("FRESHONE", buy_tickers)
+        finally:
+            db.close()
+
+    def test_fno_lot_size_parser_and_margin_compliance(self) -> None:
+        from unittest.mock import MagicMock
+        from scrapers.nse_bhavcopy import NSEBhavcopyClient
+
+        sample_csv = (
+            "UNDERLYING,SYMBOL,DEC-26,JAN-27,FEB-27\n"
+            "NIFTY 50,NIFTY,75,75,75\n"
+            "INFOSYS LIMITED,INFY,400,400,400\n"
+            "TRENT LIMITED,TRENT,100,100,100\n"
+        ).encode("utf-8")
+        mock_http = MagicMock()
+        mock_http.get_text.return_value = sample_csv.decode("utf-8")
+        client = NSEBhavcopyClient(mock_http)
+        lots = client.fetch_fno_lot_sizes()
+        self.assertIsNotNone(lots)
+        self.assertEqual(lots["INFY"], 400)
+        self.assertEqual(lots["TRENT"], 100)
+        self.assertNotIn("NIFTY", lots)
+
+        # Verify non-F&O SELL produces EXIT LONG ONLY with qty_per_1l = 0, while F&O SELL computes lot & margin
+        db = DatabaseManager(self.db_url)
+        try:
+            db.upsert_many("companies", [
+                {"ticker": "FNOSELL", "company_name": "FnO Sell Ltd", "sector": "IT"},
+                {"ticker": "CASHSELL", "company_name": "Cash Sell Ltd", "sector": "IT"},
+            ])
+            sell_base = {
+                **self._make_clean_buy_analytics(
+                    "FNOSELL", cmp=400.0, prev_close=406.0,
+                    ema_20=418.0, sma_50=435.0, sma_200=460.0, rsi_14=38.0,
+                    macd_hist=-3.0, adx_14=28.0, plus_di_14=11.0, minus_di_14=29.0,
+                    supertrend_dir="BEARISH", trend_signal="Downtrend",
+                ),
+                "fundamental_score": 25.0, "technical_score": 20.0,
+                "valuation": {"valuation_score": 20.0, "valuation_status": "Overvalued", "valuation_justification": "Rich", "earnings_yield_pct": 2.0, "graham_number": 200.0},
+            }
+            cash_sell = {**sell_base, "company_name": "Cash Sell Ltd", "is_fno_eligible": False}
+            aud = pd.DataFrame([
+                {"ticker": "FNOSELL", "confidence_score": 92.0, "field_completeness_pct": 95.0, "pledge_status": "VERIFIED_LOW"},
+                {"ticker": "CASHSELL", "confidence_score": 92.0, "field_completeness_pct": 95.0, "pledge_status": "VERIFIED_LOW"},
+            ])
+            regime = MarketRegime("RISK_ON_BULL", 24000.0, 23500.0, 22500.0, 13.0, 0.0, 1.0, "Bull")
+            out = RankingEngine(PipelineConfig().scoring, db).run(
+                run_date="2026-12-18",
+                analytics={"FNOSELL": sell_base, "CASHSELL": cash_sell},
+                audit_df=aud,
+                chart_rows=[],
+                regime=regime,
+                fno_lot_sizes={"FNOSELL": 300},
+            )
+            by_t = {r["ticker"]: r for r in out["swing_sell"]}
+            self.assertEqual(by_t["FNOSELL"]["qty_per_1l"], 300)
+            self.assertIn("Lot 300", by_t["FNOSELL"]["fno_note"])
+            self.assertIn("margin", by_t["FNOSELL"]["fno_note"].lower())
+            self.assertEqual(by_t["CASHSELL"]["qty_per_1l"], 0)
+            self.assertIn("EXIT LONG ONLY", by_t["CASHSELL"]["fno_note"].upper())
+        finally:
+            db.close()
+
+    def test_ipo_analyzer_five_pillars_and_risk_flags(self) -> None:
+        from ipo_analyzer import IPOAnalyzer
+
+        analyzer = IPOAnalyzer()
+        demo = analyzer.run(run_date="2026-12-18", demo=True)
+        self.assertTrue(demo["enabled"])
+        self.assertEqual(demo["total"], 3)
+        self.assertGreaterEqual(demo["subscribe_count"], 1)
+        self.assertGreaterEqual(demo["avoid_count"], 1)
+
+        # Red-flag SME IPO: negative OCF, 85% OFS, loss-making (negative P/E) -> must be AVOID with risk flags
+        bad = analyzer.evaluate_single({
+            "company_name": "Risky SME Co",
+            "segment": "SME",
+            "sector": "Chemicals",
+            "price_band_low": 95,
+            "price_band_high": 100,
+            "lot_size": 1200,
+            "issue_size_cr": 40,
+            "fresh_issue_cr": 6,
+            "ofs_cr": 34,
+            "pe_upper": -15.0,
+            "peer_avg_pe": 25.0,
+            "rev_cagr_3y_pct": 5.0,
+            "pat_cagr_3y_pct": -10.0,
+            "roe_pct": -4.0,
+            "roce_pct": 2.0,
+            "debt_to_equity_post": 1.8,
+            "ocf_positive": False,
+            "promoter_holding_post_pct": 42.0,
+            "qib_sub_x": 0.4,
+            "nii_sub_x": 0.8,
+            "retail_sub_x": 1.2,
+            "gmp_pct": 2.0,
+            "anchor_quality": "WEAK",
+        })
+        self.assertEqual(bad["bucket"], "AVOID")
+        self.assertEqual(bad["min_investment_inr"], 120_000.0)
+        flags_joined = " | ".join(bad["risk_flags"]).lower()
+        self.assertIn("ofs", flags_joined)
+        self.assertIn("operating cash flow", flags_joined)
+        self.assertIn("sme", flags_joined)
 
 
 if __name__ == "__main__":

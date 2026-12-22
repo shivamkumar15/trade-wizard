@@ -1,0 +1,39 @@
+{
+  "metadata": {
+    "description": "NSE/BSE Index Rebalancing & Macro Event Calendar — blocks distorted swing entries on event days.",
+    "last_reviewed": "2026-12-20"
+  },
+  "rebalancing_events": [
+    {
+      "date": "2026-12-18",
+      "event": "BSE Sensex & FTSE Semi-Annual Rebalancing (Effective 2026-12-21)",
+      "affected_tickers": ["SHRIRAMFIN", "TRENT", "DIVISLAB", "WIPRO"]
+    },
+    {
+      "date": "2027-03-31",
+      "event": "NSE Nifty Semi-Annual Rebalancing Window",
+      "affected_tickers": []
+    },
+    {
+      "date": "2027-06-18",
+      "event": "BSE Sensex Semi-Annual Rebalancing Window",
+      "affected_tickers": []
+    },
+    {
+      "date": "2027-09-30",
+      "event": "NSE Nifty Semi-Annual Rebalancing Window",
+      "affected_tickers": []
+    },
+    {
+      "date": "2027-12-17",
+      "event": "BSE Sensex & FTSE Semi-Annual Rebalancing Window",
+      "affected_tickers": []
+    }
+  ],
+  "macro_events": [
+    {
+      "date": "2027-02-01",
+      "event": "Union Budget of India — Elevated Intraday/Overnight Gap Volatility"
+    }
+  ]
+}

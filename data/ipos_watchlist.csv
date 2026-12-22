@@ -1,0 +1,5 @@
+company_name,segment,sector,open_date,close_date,listing_date,price_band_low,price_band_high,lot_size,issue_size_cr,fresh_issue_cr,ofs_cr,pe_upper,peer_avg_pe,rev_cagr_3y_pct,pat_cagr_3y_pct,roe_pct,roce_pct,debt_to_equity_post,ocf_positive,promoter_holding_post_pct,qib_sub_x,nii_sub_x,retail_sub_x,gmp_pct,anchor_quality,notes
+# Populate active Mainboard or SME Indian IPOs here (or pass --ipo-csv path/to/ipos.csv).
+# Required numeric fields: price_band_high, lot_size, issue_size_cr, fresh_issue_cr, ofs_cr.
+# Example row (uncomment and edit for live IPOs):
+# Sample Tech Ltd,MAINBOARD,IT - Software,2026-12-21,2026-12-23,2026-12-28,450,475,31,1200,850,350,28.5,36.0,24.5,31.0,22.0,26.5,0.15,1,68.0,42.5,18.2,9.4,24.0,STRONG,Debt-free SaaS expansion
